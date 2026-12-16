@@ -13,7 +13,8 @@ configurado **pela interface**, quase sem linha de comando.
 equipamentos ──syslog UDP/TCP 514──▶ rsyslog ──JSON por TCP local (127.0.0.1:10514)──▶ quasarlogs ──COPY──▶ PostgreSQL
                                      (fila em disco: se o                (whitelist,            (tabela particionada
                                       quasarlogs parar, nada se perde)    lotes de 2000)          por dia)
-NetQuasar ──webhook assinado (HMAC)──▶ quasarlogs: cadastra/atualiza equipamentos ativos = whitelist
+NetQuasar ──webhook de equipamentos (HMAC)──▶ quasarlogs: cadastra/atualiza equipamentos ativos (+ IPs extras) = whitelist
+quasarlogs ──puxa export.json (assinado, 1×/dia)──▶ NetQuasar (garantia se algum envio se perder)
 navegador ──HTTP :7070──▶ quasarlogs: interface React embutida + API /api/v1
 ```
 
@@ -58,14 +59,46 @@ porta 7070. Sem terminal os scripts não perguntam nada: a porta vem do cadastro
 | Configurações > Geral | nome do sistema, **URL pública/domínio** (monta a URL do webhook), fuso horário, alerta de silêncio |
 | Configurações > Coleta | portas UDP/TCP do syslog (reconfigura e reinicia o rsyslog na hora, validando antes), whitelist liga/desliga |
 | Configurações > Retenção | dias de retenção (padrão 90), limite de uso do disco, limpeza manual, tamanho de cada dia |
-| Configurações > Integração NetQuasar | **URL do webhook**, segredo HMAC (mostrar/gerar novo), origens permitidas, histórico de recebimentos |
+| Configurações > Integração NetQuasar | **URL do webhook**, segredo HMAC (mostrar/gerar novo), origens permitidas, histórico de recebimentos; URL do NetQuasar + **puxar a lista** (1×/dia por padrão, botão «Importar agora») |
 | Configurações > Rede | **IP/máscara, gateway, DNS** do contêiner, com desfazer automático em 2 min se não confirmar |
 | Configurações > Usuários | administradores e operadores |
 | Configurações > Sistema | estado dos serviços, ingestão, reiniciar rsyslog, auditoria |
+| NAT (CGNAT) | busca **IP público + porta + horário → IP privado** (ou por IP privado), exporta CSV; espaço/crescimento do NAT; modo (agrupar / cada linha / ignorar), janela, retenção e limite de espaço do NAT |
+
+### NAT (CGNAT) agrupado
+
+O Hillstone manda duas linhas por conexão (`NAT444:sessionbasedA [...]` e `Traffic@FLOW: NAT: ... snat to ...`),
+uns 2 mil logs/s. Com o modo **Agrupar** (padrão) essas linhas não vão para a tabela de logs: as duas viram o mesmo
+evento e, a cada janela (padrão 5 min), o Quasar Logs grava **uma linha por (IP privado, IP público)** na tabela
+`nat_sessions`, com a lista das portas públicas usadas, a primeira e a última conexão e quantos logs ela junta.
+A busca por IP público + porta + horário continua exata (a porta precisa estar na lista e o horário dentro do
+intervalo). Logs de bloco de portas (`NAT444:userbased`), Event e Threat continuam na tabela de logs como antes.
+
+- Tabela particionada por dia (UTC); retenção própria (0 = a mesma dos logs).
+- Limite de espaço (0 = 20% do disco): passando dele, apaga os dias mais antigos do NAT (nunca hoje nem ontem); se só
+  hoje e ontem já passam, ou se o disco ficar com menos de 3% livre, **pausa** só a gravação do NAT e retoma sozinho.
+- O limite de uso do disco (Retenção) também considera os dias do NAT.
 
 > **Rede no LXC:** o Proxmox reescreve `/etc/network/interfaces` ao reiniciar o contêiner. Ao aplicar a rede pela
 > interface, o Quasar Logs cria `/etc/network/.pve-ignore.interfaces` para o Proxmox não desfazer a mudança. A tela
 > do Proxmox continua mostrando o IP antigo; se o *IP filter* do firewall do Proxmox estiver ligado, libere o novo.
+
+## Licença (Central NQ)
+
+O Quasar Logs só funciona com a licença liberada na Central NQ, como o NetQuasar. A Central entrega a chave do
+servidor na instalação e na atualização (`NQ_LICENSE_KEY`, `NQ_CENTRAL_URL`, `NQ_PUBLIC_KEY`); os scripts gravam em
+`/etc/quasarlogs/quasarlogs.env` (`QL_LICENSE_KEY`, `QL_CENTRAL_URL`, `QL_CENTRAL_PUBKEY`). A cada 5 min o Quasar Logs
+faz o check-in assinado (`POST /agent/v1/check` com `"project":"QuasarLogs"`); a resposta vem assinada em Ed25519.
+
+- Bloqueado na Central (cliente ou servidor), chave usada em outra máquina, sem contato há mais de 72 h ou sem chave:
+  a interface mostra **Acesso bloqueado** e a API responde `403 license_blocked`. A **coleta continua** gravando os logs.
+- *Configurações > Sistema > Licença*: situação, cliente, último contato, validade sem contato e *Verificar agora*.
+- O projeto precisa estar cadastrado no servidor na Central (tela Projetos), com o nome «QuasarLogs» ou «Quasar Logs».
+- Instalação manual, fora da Central: `NQ_LICENSE_KEY=… NQ_CENTRAL_URL=https://central… NQ_PUBLIC_KEY=… bash instalar.sh`
+  (a chave pública está em `https://central…/agent/v1/pubkey`).
+- Pacote de desenvolvimento (`go run`, sem `-X …/license.Enforce=true`) e sem chave: licença desligada.
+
+Contrato completo: `Central-NetQuasar/docs/padrao-projetos/01-contrato-central.md` §12.
 
 ## Verificar, atualizar e remover
 
@@ -124,10 +157,10 @@ cd web && npm install && npm run dev
 Pacote de instalação: `bash scripts/build-release.sh` → `release/quasarlogs-<versão>-linux-amd64.tar.gz`
 (binário com a interface embutida; o servidor do cliente não precisa de Go, Node nem do código).
 
-Integração com o NetQuasar: contrato do webhook em [docs/WEBHOOK-NETQUASAR.md](docs/WEBHOOK-NETQUASAR.md).
+Integração com o NetQuasar: no NetQuasar, *Integrações → Webhook de equipamentos* com a URL e o segredo de
+*Configurações > Integração NetQuasar* (o Quasar Logs entende o formato nativo do NetQuasar). Detalhes, tabela de
+campos/tipos e o formato próprio em [docs/WEBHOOK-NETQUASAR.md](docs/WEBHOOK-NETQUASAR.md).
 
 ## Ainda não feito
 
-- Licenciamento pela Central NQ (decidido para uma fase posterior).
-- Lado do NetQuasar (tela de domínios/webhook e disparo ao salvar equipamento ativo).
 - HTTPS próprio (por enquanto use um proxy reverso na frente e `QL_TRUST_PROXY=true`).

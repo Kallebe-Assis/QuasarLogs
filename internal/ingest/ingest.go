@@ -23,6 +23,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/Kallebe-Assis/QuasarLogs/internal/nat"
 )
 
 const (
@@ -91,6 +93,8 @@ type Ingester struct {
 	spoolPath string      // pendências gravadas em disco quando o banco está fora no desligamento
 	stopping  atomic.Bool // desligando: não insistir para sempre no banco
 
+	nat *nat.Aggregator // agrupa os logs de NAT por conexão (nil = desligado)
+
 	whitelist        atomic.Pointer[map[netip.Addr]int32]
 	whitelistEnabled atomic.Bool
 
@@ -127,9 +131,14 @@ func New(pool *pgxpool.Pool, addr, dataDir string) *Ingester {
 
 func (in *Ingester) SetWhitelistEnabled(v bool) { in.whitelistEnabled.Store(v) }
 
+// SetNat liga o agrupamento de NAT (chamar antes de Run).
+func (in *Ingester) SetNat(a *nat.Aggregator) { in.nat = a }
+
 // ReloadWhitelist relê do banco os equipamentos ativos.
 func (in *Ingester) ReloadWhitelist(ctx context.Context) error {
-	rows, err := in.pool.Query(ctx, `SELECT id, ip FROM devices WHERE enabled`)
+	// IPs extras primeiro: se o mesmo IP for o principal de outro equipamento, o principal vale.
+	rows, err := in.pool.Query(ctx, `SELECT x.device_id, x.ip, 0 AS pri FROM device_ips x JOIN devices d ON d.id = x.device_id WHERE d.enabled
+		UNION ALL SELECT id, ip, 1 FROM devices WHERE enabled ORDER BY pri`)
 	if err != nil {
 		return err
 	}
@@ -138,7 +147,8 @@ func (in *Ingester) ReloadWhitelist(ctx context.Context) error {
 	for rows.Next() {
 		var id int32
 		var p netip.Prefix
-		if err := rows.Scan(&id, &p); err != nil {
+		var pri int
+		if err := rows.Scan(&id, &p, &pri); err != nil {
 			return err
 		}
 		m[p.Addr().Unmap()] = id
@@ -291,6 +301,23 @@ func (in *Ingester) accept(w wire) {
 	if ok {
 		id := devID
 		r.deviceID = &id
+	}
+	// NAT por conexão (CGNAT): vai agrupado para nat_sessions em vez de uma linha por conexão em logs
+	if in.nat != nil {
+		dev := int32(0)
+		if ok {
+			dev = devID
+		}
+		if in.nat.Handle(dev, ip, r.received, msg) {
+			if ok {
+				in.mu.Lock()
+				if s, has := in.seen[dev]; !has || r.received.After(s.at) {
+					in.seen[dev] = seenInfo{at: r.received, host: host}
+				}
+				in.mu.Unlock()
+			}
+			return
+		}
 	}
 	in.queue <- r // bloqueia se a fila encher: o rsyslog segura o resto
 }

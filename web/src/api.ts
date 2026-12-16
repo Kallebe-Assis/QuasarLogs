@@ -26,9 +26,27 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   }
   if (!res.ok) {
     if (res.status === 401 && path !== "/auth/login") window.dispatchEvent(new Event("ql:unauthorized"));
+    if (res.status === 403 && data?.error === "license_blocked") window.dispatchEvent(new Event("ql:license-blocked"));
     throw new ApiError(res.status, data?.error || `erro ${res.status}`);
   }
   return data as T;
+}
+
+// Licença da Central NQ (GET /license/status).
+export interface LicenseStatus {
+  enabled: boolean;
+  allowed: boolean;
+  reason?: string;
+  notice?: string;
+  customer_name?: string;
+  plan_name?: string;
+  instance_name?: string;
+  central_url?: string;
+  key_id?: string;
+  valid_until?: string;
+  last_check_at?: string;
+  last_ok_at?: string;
+  last_error?: string;
 }
 
 export const api = {
@@ -75,6 +93,7 @@ export interface Device {
   last_log_at: string | null;
   last_hostname: string;
   logs_24h: number;
+  extra_ips?: string[]; // IPs extras vindos do NetQuasar (também autorizados)
 }
 
 export interface UnknownSource {
@@ -140,7 +159,66 @@ export interface Settings {
     netquasar_url: string;
     allowed_ips: string[];
     disable_missing_on_sync: boolean;
+    api_key: string;
+    pull_hours: number;
   };
+  nat: NatSettings;
+}
+
+// ---------------- NAT agrupado (CGNAT) ----------------
+
+export interface NatSettings {
+  mode: "aggregate" | "raw" | "ignore";
+  window_minutes: number;
+  retention_days: number;
+  max_size_mb: number;
+}
+
+export interface NatRow {
+  id: number;
+  first: string;
+  last: string;
+  device_id: number | null;
+  device_name: string;
+  source_ip: string;
+  private_ip: string;
+  public_ip: string;
+  ports: number[];
+  port_count: number;
+  hits: number;
+  protocols: string;
+}
+
+export interface NatStatus {
+  stats: {
+    mode: string;
+    window_minutes: number;
+    received: number;
+    rows_stored: number;
+    events_stored: number;
+    ignored: number;
+    discarded: number;
+    lost: number;
+    open_groups: number;
+    pending: number;
+    recv_per_sec: number;
+    rows_per_min: number;
+    paused: boolean;
+    pause_reason?: string;
+    paused_since?: string;
+    last_error?: string;
+  };
+  storage: {
+    at: string;
+    bytes: number;
+    cap_bytes: number;
+    cap_auto: boolean;
+    rows_estimate: number;
+    growth_per_day: number;
+    partitions: { name: string; day: string; bytes: number; rows_estimate: number }[] | null;
+  };
+  settings: NatSettings;
+  disk: { percent: number; total: number; free: number };
 }
 
 export interface SettingsResponse {
@@ -168,6 +246,7 @@ export const KINDS: Record<string, string> = {
   roteador: "Roteador",
   switch: "Switch",
   servidor: "Servidor",
+  appliance: "Appliance (firewall/CGNAT)",
   outro: "Outro",
 };
 

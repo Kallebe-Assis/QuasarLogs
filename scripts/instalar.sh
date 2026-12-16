@@ -122,6 +122,7 @@ psql "$DBURL" -qtAXc 'select 1' >/dev/null 2>&1 && ok "login com o usuário do Q
 # ---------------- 6. configuração de inicialização ----------------
 titulo "Gravando a configuração de inicialização"
 TRUST="$(env_get QL_TRUST_PROXY)"
+LIC_ANTES="$(grep -E '^QL_(LICENSE_KEY|CENTRAL_URL|CENTRAL_PUBKEY)=' "$ENVF" 2>/dev/null)" # reinstalação mantém a licença
 cat > "$ENVF.novo" <<EOF
 # Configuração de inicialização do Quasar Logs (o resto se configura pela interface).
 QL_DATABASE_URL=$DBURL
@@ -133,10 +134,13 @@ QL_RSYSLOG_CONF=$RSYSLOG_CONF
 QL_DISK_PATH=/
 # Ative se a interface ficar atrás de um proxy reverso (aceita X-Forwarded-For/Proto)
 QL_TRUST_PROXY=${TRUST:-false}
+# Licença da Central NQ (gravada a partir de NQ_LICENSE_KEY, NQ_CENTRAL_URL e NQ_PUBLIC_KEY)
+${LIC_ANTES}
 EOF
 [[ -s "$ENVF.novo" ]] || abortar "falha ao gravar $ENVF"
 mv "$ENVF.novo" "$ENVF" && chown root:quasarlogs "$ENVF" && chmod 0640 "$ENVF"
 [[ "$(stat -c '%U:%G:%a' "$ENVF")" == root:quasarlogs:640 ]] && ok "$ENVF gravado (porta $PORTA)" || abortar "permissões de $ENVF não ficaram certas"
+gravar_licenca
 
 # ---------------- 7. rsyslog ----------------
 titulo "Configurando o rsyslog"

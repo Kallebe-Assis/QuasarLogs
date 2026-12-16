@@ -248,6 +248,7 @@ type Device struct {
 	LastLogAt    *time.Time `json:"last_log_at"`
 	LastHostname string     `json:"last_hostname"`
 	Logs24h      int64      `json:"logs_24h"`
+	ExtraIPs     []string   `json:"extra_ips"` // IPs extras (vindos do NetQuasar) que também mandam logs por ele
 }
 
 type DeviceInput struct {
@@ -259,7 +260,7 @@ type DeviceInput struct {
 	Enabled     bool   `json:"enabled"`
 }
 
-var DeviceKinds = map[string]bool{"olt": true, "mikrotik": true, "roteador": true, "switch": true, "servidor": true, "outro": true}
+var DeviceKinds = map[string]bool{"olt": true, "mikrotik": true, "roteador": true, "switch": true, "servidor": true, "appliance": true, "outro": true}
 
 func NormalizeIP(s string) (netip.Prefix, error) {
 	a, err := netip.ParseAddr(strings.TrimSpace(s))
@@ -289,12 +290,13 @@ func (in *DeviceInput) Validate() (netip.Prefix, error) {
 }
 
 const deviceCols = `d.id, host(d.ip), d.name, d.description, d.kind, d.vendor, d.enabled, d.source, d.external_id,
-	d.created_at, d.updated_at, d.last_log_at, d.last_hostname`
+	d.created_at, d.updated_at, d.last_log_at, d.last_hostname,
+	COALESCE((SELECT array_agg(host(x.ip) ORDER BY x.ip) FROM device_ips x WHERE x.device_id = d.id), '{}')`
 
 func scanDevice(row pgx.Row, extra ...any) (*Device, error) {
 	d := &Device{}
 	dst := []any{&d.ID, &d.IP, &d.Name, &d.Description, &d.Kind, &d.Vendor, &d.Enabled, &d.Source, &d.ExternalID,
-		&d.CreatedAt, &d.UpdatedAt, &d.LastLogAt, &d.LastHostname}
+		&d.CreatedAt, &d.UpdatedAt, &d.LastLogAt, &d.LastHostname, &d.ExtraIPs}
 	if len(extra) > 0 {
 		dst = append(dst, &d.Logs24h)
 	}
@@ -415,19 +417,47 @@ type SyncDevice struct {
 	Kind        string `json:"type"`
 	Vendor      string `json:"vendor"`
 	Status      string `json:"status"` // active | inactive (qualquer coisa diferente de active desativa)
+	// IPs extras (também autorizados a mandar logs em nome deste equipamento).
+	ExtraIPs []string `json:"extra_ips"`
 }
+
+// errNoIP: equipamento do NetQuasar sem nenhum IP (não há o que autorizar).
+var errNoIP = errors.New("sem IP")
 
 type SyncResult struct {
 	Created  int      `json:"created"`
 	Updated  int      `json:"updated"`
 	Disabled int      `json:"disabled"`
 	Deleted  int      `json:"deleted"`
+	Skipped  int      `json:"skipped"` // sem IP no NetQuasar (ex.: gerador): não entram na whitelist
 	Errors   []string `json:"errors"`
 }
 
 // UpsertFromNetQuasar cria/atualiza pelo external_id (ou, se não houver, pelo IP).
 // Equipamento não ativo fica desativado (sai da whitelist), mas o histórico de logs continua.
+// fullSync+disableMissing: a lista é completa e quem não veio é desativado.
 func (s *Store) UpsertFromNetQuasar(ctx context.Context, list []SyncDevice, fullSync, disableMissing bool) (SyncResult, error) {
+	return s.syncNetQuasar(ctx, list, "", fullSync && disableMissing)
+}
+
+// SyncPageFromNetQuasar grava um lote da sincronização completa do NetQuasar (devices.sync, em lotes de 200 com
+// o mesmo sync_id). No último lote, com disableMissing, desativa os equipamentos do NetQuasar que não vieram em
+// nenhum lote desse sync_id.
+func (s *Store) SyncPageFromNetQuasar(ctx context.Context, list []SyncDevice, syncID string, lastPage, disableMissing bool) (SyncResult, error) {
+	res, err := s.syncNetQuasar(ctx, list, syncID, false)
+	if err != nil || !lastPage || !disableMissing || syncID == "" {
+		return res, err
+	}
+	t, err := s.Pool.Exec(ctx, `UPDATE devices SET enabled=false, updated_at=now()
+		WHERE source='netquasar' AND enabled AND nq_sync_id IS DISTINCT FROM $1`, syncID)
+	if err != nil {
+		return res, err
+	}
+	res.Disabled += int(t.RowsAffected())
+	return res, nil
+}
+
+func (s *Store) syncNetQuasar(ctx context.Context, list []SyncDevice, syncID string, disableMissing bool) (SyncResult, error) {
 	res := SyncResult{Errors: []string{}}
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
@@ -450,7 +480,16 @@ func (s *Store) UpsertFromNetQuasar(ctx context.Context, list []SyncDevice, full
 		kind, err := upsertOne(ctx, sp, d)
 		if err != nil {
 			sp.Rollback(ctx)
-			res.Errors = append(res.Errors, d.ExternalID+": "+err.Error())
+			if errors.Is(err, errNoIP) {
+				res.Skipped++
+				// sem IP: se já existia (tinha IP antes), sai da whitelist
+				if t, e := tx.Exec(ctx, `UPDATE devices SET enabled=false, updated_at=now()
+					WHERE source='netquasar' AND external_id=$1 AND enabled`, d.ExternalID); e == nil {
+					res.Disabled += int(t.RowsAffected())
+				}
+				continue
+			}
+			res.Errors = append(res.Errors, label(d)+": "+err.Error())
 			continue
 		}
 		if err := sp.Commit(ctx); err != nil {
@@ -465,7 +504,12 @@ func (s *Store) UpsertFromNetQuasar(ctx context.Context, list []SyncDevice, full
 			res.Updated++
 		}
 	}
-	if fullSync && disableMissing {
+	if syncID != "" && len(seen) > 0 {
+		if _, err := tx.Exec(ctx, `UPDATE devices SET nq_sync_id=$1 WHERE source='netquasar' AND external_id = ANY($2)`, syncID, seen); err != nil {
+			return res, err
+		}
+	}
+	if disableMissing {
 		t, err := tx.Exec(ctx, `UPDATE devices SET enabled=false, updated_at=now()
 			WHERE source='netquasar' AND enabled AND NOT (external_id = ANY($1))`, seen)
 		if err != nil {
@@ -476,7 +520,63 @@ func (s *Store) UpsertFromNetQuasar(ctx context.Context, list []SyncDevice, full
 	return res, tx.Commit(ctx)
 }
 
+func label(d SyncDevice) string {
+	if d.Name != "" {
+		return d.Name + " (" + d.ExternalID + ")"
+	}
+	return d.ExternalID
+}
+
 func upsertOne(ctx context.Context, tx pgx.Tx, d SyncDevice) (string, error) {
+	extras := []netip.Prefix{}
+	for _, e := range d.ExtraIPs {
+		if p, err := NormalizeIP(e); err == nil {
+			extras = append(extras, p)
+		}
+	}
+	if strings.TrimSpace(d.IPv4) == "" {
+		if len(extras) == 0 {
+			return "", errNoIP
+		}
+		// sem IP principal: o primeiro IP extra vira o principal
+		d.IPv4, extras = extras[0].Addr().String(), extras[1:]
+	}
+	kind, err := upsertMain(ctx, tx, d)
+	if err != nil {
+		return "", err
+	}
+	return kind, setExtraIPs(ctx, tx, d.ExternalID, extras)
+}
+
+// setExtraIPs troca os IPs extras do equipamento. IP que já é o principal de outro equipamento, ou extra de
+// outro, é ignorado (o cadastro do outro vale).
+func setExtraIPs(ctx context.Context, tx pgx.Tx, externalID string, extras []netip.Prefix) error {
+	var id int
+	var main netip.Prefix
+	if err := tx.QueryRow(ctx, `SELECT id, ip FROM devices WHERE source='netquasar' AND external_id=$1`, externalID).Scan(&id, &main); err != nil {
+		return err
+	}
+	keep := []netip.Prefix{}
+	for _, p := range extras {
+		if p != main {
+			keep = append(keep, p)
+		}
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM device_ips WHERE device_id=$1 AND NOT (ip = ANY($2))`, id, keep); err != nil {
+		return err
+	}
+	for _, p := range keep {
+		if _, err := tx.Exec(ctx, `INSERT INTO device_ips(ip, device_id, note) SELECT $1, $2, 'NetQuasar'
+			WHERE NOT EXISTS (SELECT 1 FROM devices WHERE ip=$1)
+			ON CONFLICT (ip) DO NOTHING`, p, id); err != nil {
+			return err
+		}
+		tx.Exec(ctx, `DELETE FROM unknown_sources WHERE ip=$1`, p)
+	}
+	return nil
+}
+
+func upsertMain(ctx context.Context, tx pgx.Tx, d SyncDevice) (string, error) {
 	st := strings.ToLower(strings.TrimSpace(d.Status))
 	in := DeviceInput{IP: d.IPv4, Name: d.Name, Description: d.Description, Kind: d.Kind, Vendor: d.Vendor,
 		Enabled: st == "active" || st == "ativo"}

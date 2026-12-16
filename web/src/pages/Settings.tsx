@@ -1,15 +1,17 @@
 import { useEffect, useMemo, useState } from "react";
 import { NavLink, Navigate, Route, Routes } from "react-router-dom";
-import { Copy, Eye, Globe, HardDrive, Link2, Network, RefreshCw, Save, Server, SlidersHorizontal, Users, Radio } from "lucide-react";
-import { api, fmtBytes, fmtDateTime, fmtNumber, IngestStats, matchText, Settings as S, SettingsResponse } from "../api";
+import { BookOpen, Copy, Eye, Globe, HardDrive, Link2, Network, RefreshCw, Save, Server, SlidersHorizontal, Users, Radio } from "lucide-react";
+import { api, fmtBytes, fmtDateTime, fmtNumber, IngestStats, LicenseStatus, matchText, Settings as S, SettingsResponse } from "../api";
 import { Alert, Check, Field, Highlight, Loading, NoResults, SearchBar, Spinner, useConfirm, useLoad, useMeta, useToast } from "../components/ui";
 import { UsersTab } from "./Users";
+import { Guide } from "./Devices";
 
 const TABS = [
   { path: "geral", label: "Geral", icon: SlidersHorizontal },
   { path: "coleta", label: "Coleta (Syslog)", icon: Radio },
   { path: "retencao", label: "Retenção", icon: HardDrive },
   { path: "integracao", label: "Integração NetQuasar", icon: Link2 },
+  { path: "como-configurar", label: "Como configurar o equipamento", icon: BookOpen },
   { path: "rede", label: "Rede", icon: Network },
   { path: "usuarios", label: "Usuários", icon: Users },
   { path: "sistema", label: "Sistema", icon: Server },
@@ -42,6 +44,7 @@ export default function Settings() {
           <Route path="coleta" element={<Collect s={data} onSaved={reload} />} />
           <Route path="retencao" element={<Retention s={data} onSaved={reload} />} />
           <Route path="integracao" element={<Integration s={data} onSaved={reload} setData={setData} />} />
+          <Route path="como-configurar" element={<Guide />} />
           <Route path="rede" element={<NetworkTab />} />
           <Route path="usuarios" element={<UsersTab />} />
           <Route path="sistema" element={<SystemTab />} />
@@ -313,6 +316,24 @@ function Integration({ s, onSaved, setData }: TabProps & { setData: (d: Settings
   const [secret, setSecret] = useState(s.settings.netquasar.secret);
   const { busy, save } = useSave<S["netquasar"]>("/settings/netquasar", onSaved);
   const deliveries = useLoad(() => api.get<any[]>("/settings/netquasar/deliveries"));
+  const [pulling, setPulling] = useState(false);
+  const pullNow = async () => {
+    setPulling(true);
+    try {
+      const r = await api.post<{ created: number; updated: number; disabled: number; skipped: number; errors: string[] }>("/settings/netquasar/pull");
+      toast(
+        r.errors.length ? "err" : "ok",
+        `Importado: ${r.created} novos, ${r.updated} atualizados, ${r.disabled} desativados` +
+          (r.skipped ? `, ${r.skipped} sem IP` : "") +
+          (r.errors.length ? ` — ${r.errors.length} com erro (veja Últimos recebimentos)` : ""),
+      );
+    } catch (e: any) {
+      toast("err", e?.message ?? String(e));
+    } finally {
+      setPulling(false);
+      deliveries.reload();
+    }
+  };
   const [dq, setDq] = useState("");
   const [dRes, setDRes] = useState("");
   const dList = useMemo(
@@ -337,6 +358,19 @@ function Integration({ s, onSaved, setData }: TabProps & { setData: (d: Settings
     <>
       <div className="card">
         <h2>Dados para cadastrar no NetQuasar</h2>
+        <ol className="steps hint">
+          <li>
+            No NetQuasar: <b>Integrações → Webhook de equipamentos → Novo</b> (ou Equipamentos → ⋮ → Webhook de equipamentos).
+          </li>
+          <li>Nome «Quasar Logs», cole a <b>URL do webhook</b> e o <b>segredo</b> abaixo. Deixe os 3 eventos marcados.</li>
+          <li>
+            Opcional: em <b>Categorias</b>, marque só os tipos que mandam syslog (OLT, Mikrotik, Concentrador, Switch, Appliance…). Nenhuma marcada = todos.
+          </li>
+          <li>
+            Clique em <b>Testar</b> e depois em <b>Sincronizar tudo</b>. Só equipamentos com modo operacional <b>Ativo</b> entram na whitelist; os IPs
+            extras do equipamento também são autorizados.
+          </li>
+        </ol>
         <Field label="URL do webhook">
           <div className="secret">
             <code>{s.webhook_url}</code>
@@ -375,25 +409,58 @@ function Integration({ s, onSaved, setData }: TabProps & { setData: (d: Settings
           onChange={(v) => setF({ ...f, disable_missing_on_sync: v })}
         />
         <div className="form-grid">
-          <Field label="URL do NetQuasar (referência)" hint="Opcional; só para registro.">
+          <Field
+            label="URL do NetQuasar"
+            hint="Para o Quasar Logs também puxar a lista (garantia caso algum envio se perca). Ex.: https://noc.seuprovedor.com.br"
+          >
             <input value={f.netquasar_url} onChange={(e) => setF({ ...f, netquasar_url: e.target.value })} placeholder="https://noc.seuprovedor.com.br" />
+          </Field>
+          <Field label="Puxar a lista do NetQuasar" hint="Usa o mesmo segredo do webhook; respeita as categorias marcadas lá.">
+            <select value={f.pull_hours ?? 24} onChange={(e) => setF({ ...f, pull_hours: Number(e.target.value) })}>
+              <option value={0}>Só pelo botão</option>
+              <option value={1}>A cada 1 hora</option>
+              <option value={6}>A cada 6 horas</option>
+              <option value={12}>A cada 12 horas</option>
+              <option value={24}>1× por dia</option>
+            </select>
+          </Field>
+          <Field
+            label="Chave de API do NetQuasar (opcional)"
+            hint="Só se preferir puxar pela chave (NETQUASAR_API_KEYS) em vez do segredo do webhook. Vazio = usa o segredo."
+          >
+            <input
+              value={f.api_key ?? ""}
+              onChange={(e) => setF({ ...f, api_key: e.target.value })}
+              placeholder="vazio = assinatura com o segredo"
+              autoComplete="off"
+            />
           </Field>
           <Field label="Aceitar só destas origens" hint="Um IP ou rede por linha. Vazio = qualquer origem (a assinatura continua obrigatória).">
             <textarea rows={3} value={ips} onChange={(e) => setIps(e.target.value)} placeholder={"10.0.0.10\n192.168.0.0/24"} />
           </Field>
         </div>
-        <SaveButton
-          busy={busy}
-          onClick={() =>
-            save({
-              ...f,
-              allowed_ips: ips
-                .split(/[\n,]/)
-                .map((x) => x.trim())
-                .filter(Boolean),
-            })
-          }
-        />
+        <div className="row">
+          <SaveButton
+            busy={busy}
+            onClick={() =>
+              save({
+                ...f,
+                allowed_ips: ips
+                  .split(/[\n,]/)
+                  .map((x) => x.trim())
+                  .filter(Boolean),
+              })
+            }
+          />
+          <button
+            className="btn"
+            onClick={pullNow}
+            disabled={pulling || !s.settings.netquasar.netquasar_url}
+            title={s.settings.netquasar.netquasar_url ? "Busca agora a lista completa no NetQuasar" : "Salve a URL do NetQuasar primeiro"}
+          >
+            <RefreshCw size={13} className={pulling ? "spin" : ""} /> Importar do NetQuasar agora
+          </button>
+        </div>
       </div>
 
       <div className="card">
@@ -454,19 +521,21 @@ function Integration({ s, onSaved, setData }: TabProps & { setData: (d: Settings
       </div>
 
       <div className="card">
-        <h2>Formato do envio (para o desenvolvimento do NetQuasar)</h2>
-        <pre className="code">{`POST ${s.webhook_url}
-Content-Type: application/json
-X-QL-Timestamp: <unix em segundos>
-X-QL-Signature: sha256=<hex(HMAC-SHA256(segredo, timestamp + "." + corpo))>
-
-{"event":"device.upsert","device":{"external_id":"123","name":"OLT Centro","ipv4":"10.0.0.2",
- "type":"olt","vendor":"Huawei","description":"POP Centro","status":"active"}}
-
-{"event":"device.delete","external_ids":["123"]}
-{"event":"devices.sync","devices":[ ...lista completa dos ativos... ]}`}</pre>
+        <h2>Como o Quasar Logs lê o cadastro do NetQuasar</h2>
+        <table className="tbl">
+          <tbody>
+            <tr><td>Nome</td><td>descrição do equipamento</td></tr>
+            <tr><td>IP</td><td>IP principal + IPs extras (todos autorizados; logs de qualquer um caem no mesmo equipamento)</td></tr>
+            <tr><td>Ativo</td><td>modo operacional «Ativo»; Inativo, Manutenção e Reserva saem da whitelist (o histórico fica)</td></tr>
+            <tr><td>Tipo</td><td>OLT → OLT · Mikrotik → MikroTik · Concentrador → Roteador · Switch → Switch · Servidor/Máquina Virtual → Servidor · categoria Appliance/Firewall/CGNAT ou marca Hillstone, Fortinet, pfSense, Sophos… → Appliance · resto → Outro</td></tr>
+            <tr><td>Fabricante</td><td>marca + modelo</td></tr>
+            <tr><td>Descrição</td><td>POP · localidade</td></tr>
+            <tr><td>Excluído</td><td>desativado (não apagado, para os logs antigos manterem o nome)</td></tr>
+            <tr><td>Sem IP</td><td>ignorado (ex.: gerador)</td></tr>
+          </tbody>
+        </table>
         <p className="hint">
-          Teste de conexão: <span className="mono">POST …/api/v1/integrations/netquasar/ping</span> com a mesma assinatura. Detalhes em
+          Também aceita o formato próprio do Quasar Logs (<span className="mono">X-QL-Signature</span>, eventos device.upsert/device.delete/devices.sync). Detalhes em
           docs/WEBHOOK-NETQUASAR.md.
         </p>
       </div>
@@ -658,6 +727,79 @@ function NetworkTab() {
 
 // ---------------- Sistema ----------------
 
+// Licença da Central NQ (check-in a cada 5 min; ver internal/license).
+function LicenseCard() {
+  const toast = useToast();
+  const { data, reload } = useLoad(() => api.get<LicenseStatus>("/license/status"));
+  const [busy, setBusy] = useState(false);
+  const check = async () => {
+    setBusy(true);
+    try {
+      const s = await api.post<LicenseStatus>("/license/refresh");
+      toast(s.allowed ? "ok" : "err", s.allowed ? "Licença confirmada na Central NQ" : s.reason || "Licença bloqueada");
+      reload();
+    } catch (e: any) {
+      toast("err", e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  if (!data) return null;
+  return (
+    <div className="card">
+      <div className="row between">
+        <h2>Licença (Central NQ)</h2>
+        {data.enabled && (
+          <button className="btn sm" onClick={check} disabled={busy}>
+            {busy ? <Spinner size={13} /> : <RefreshCw size={13} />} Verificar agora
+          </button>
+        )}
+      </div>
+      {!data.enabled ? (
+        <div className="hint">Licença desligada (versão de desenvolvimento, sem chave de licença).</div>
+      ) : (
+        <table className="tbl">
+          <tbody>
+            <tr>
+              <td>Situação</td>
+              <td>{data.allowed ? <span className="badge ok">liberada</span> : <span className="badge bad">bloqueada</span>}</td>
+            </tr>
+            {data.customer_name && (
+              <tr>
+                <td>Cliente</td>
+                <td>
+                  {data.customer_name}
+                  {data.plan_name ? ` · plano ${data.plan_name}` : ""}
+                  {data.instance_name ? ` · servidor ${data.instance_name}` : ""}
+                </td>
+              </tr>
+            )}
+            <tr>
+              <td>Central</td>
+              <td className="mono">
+                {data.central_url} <span className="hint">chave {data.key_id}</span>
+              </td>
+            </tr>
+            <tr>
+              <td>Último contato</td>
+              <td>
+                {data.last_ok_at ? fmtDateTime(data.last_ok_at) : "—"}
+                {data.last_error && <div className="hint">última tentativa falhou: {data.last_error}</div>}
+              </td>
+            </tr>
+            <tr>
+              <td>Vale sem contato até</td>
+              <td>{data.valid_until ? fmtDateTime(data.valid_until) : "—"}</td>
+            </tr>
+          </tbody>
+        </table>
+      )}
+      {data.notice && <Alert kind="warn">{data.notice}</Alert>}
+      {data.enabled && !data.allowed && data.reason && <Alert kind="bad">{data.reason}</Alert>}
+    </div>
+  );
+}
+
 function SystemTab() {
   const toast = useToast();
   const { data, reload } = useLoad(() => api.get<any>("/system"));
@@ -687,6 +829,7 @@ function SystemTab() {
   );
   return (
     <>
+      <LicenseCard />
       <div className="grid two">
         <div className="card">
           <div className="row between">

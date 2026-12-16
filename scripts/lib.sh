@@ -108,6 +108,32 @@ pgq() { pg psql -qtAX -d "${2:-postgres}" -c "$1" 2>/dev/null; }
 env_get() { grep -E "^$1=" "$ENVF" 2>/dev/null | head -1 | cut -d= -f2-; }
 http_port() { local a; a="$(env_get QL_HTTP_ADDR)"; a="${a##*:}"; echo "${a:-7070}"; }
 
+# env_put CHAVE VALOR: troca (ou acrescenta) uma linha CHAVE=VALOR em $ENVF, mantendo as permissões.
+env_put() {
+  local tmp="$ENVF.tmp.$$"
+  awk -v k="$1" -v v="$2" 'BEGIN{d=0} index($0, k"=")==1 {print k"="v; d=1; next} {print} END{if(!d) print k"="v}' "$ENVF" > "$tmp" \
+    && cat "$tmp" > "$ENVF" && rm -f "$tmp"
+}
+
+# Licença da Central NQ (o Quasar Logs só funciona com a licença liberada): a Central manda NQ_LICENSE_KEY,
+# NQ_CENTRAL_URL e NQ_PUBLIC_KEY ao instalar e ao atualizar. Grava em $ENVF como QL_LICENSE_KEY, QL_CENTRAL_URL e
+# QL_CENTRAL_PUBKEY; o que não veio fica como estava. Sem chave, o pacote oficial abre bloqueado.
+gravar_licenca() {
+  local mudou=0
+  if [[ -n "${NQ_LICENSE_KEY:-}" ]]; then env_put QL_LICENSE_KEY "$NQ_LICENSE_KEY"; mudou=1; fi
+  if [[ -n "${NQ_CENTRAL_URL:-}" ]]; then env_put QL_CENTRAL_URL "$NQ_CENTRAL_URL"; mudou=1; fi
+  if [[ -n "${NQ_PUBLIC_KEY:-}" ]]; then env_put QL_CENTRAL_PUBKEY "$NQ_PUBLIC_KEY"; mudou=1; fi
+  local k c p
+  k="$(env_get QL_LICENSE_KEY)"; c="$(env_get QL_CENTRAL_URL)"; p="$(env_get QL_CENTRAL_PUBKEY)"
+  if [[ ${#k} -eq 32 && -n "$c" && -n "$p" ]]; then
+    [[ $mudou -eq 1 ]] && ok "licença da Central NQ gravada (chave ${k:0:4}…, Central $c)" || ok "licença da Central NQ já configurada (Central $c)"
+    if curl -fsS -m 8 -o /dev/null "${c%/}/agent/v1/pubkey" 2>>"$QL_LOG"; then ok "Central NQ acessível deste servidor"
+    else aviso "a Central NQ ($c) não respondeu deste servidor: sem contato por 72 h o Quasar Logs bloqueia"; fi
+  else
+    aviso "sem licença da Central NQ (chave, endereço ou chave pública): o Quasar Logs vai abrir BLOQUEADO. Instale/atualize pela Central NQ, ou rode com NQ_LICENSE_KEY=… NQ_CENTRAL_URL=… NQ_PUBLIC_KEY=… na frente do comando"
+  fi
+}
+
 # porta_ocupada PORTA tcp|udp  -> imprime o nome do processo que escuta, vazio se livre
 porta_dono() {
   local flag=-ltnpH; [[ "$2" == udp ]] && flag=-lunpH

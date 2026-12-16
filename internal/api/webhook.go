@@ -36,6 +36,12 @@ const webhookTolerance = 5 * time.Minute
 
 // verifyWebhook confere origem, assinatura, horário e repetição. Devolve o corpo lido.
 func (s *Server) verifyWebhook(r *http.Request) ([]byte, int, error) {
+	// Dois formatos de cabeçalho: o do Quasar Logs (X-QL-*) e o do webhook nativo do NetQuasar (X-NetQuasar-*).
+	// A conta é a mesma: HMAC-SHA256(segredo, timestamp + "." + corpo).
+	tsHeader, sigHeader := "X-QL-Timestamp", "X-QL-Signature"
+	if isNativeNetQuasar(r) {
+		tsHeader, sigHeader = "X-NetQuasar-Timestamp", "X-NetQuasar-Signature"
+	}
 	cfg := s.Settings.Get().NetQuasar
 	if !cfg.Enabled {
 		return nil, 403, errors.New("integração com o NetQuasar desativada")
@@ -61,18 +67,18 @@ func (s *Server) verifyWebhook(r *http.Request) ([]byte, int, error) {
 	if err != nil {
 		return nil, 400, err
 	}
-	tsStr := r.Header.Get("X-QL-Timestamp")
+	tsStr := r.Header.Get(tsHeader)
 	ts, err := strconv.ParseInt(tsStr, 10, 64)
 	if err != nil {
-		return nil, 401, errors.New("cabeçalho X-QL-Timestamp ausente ou inválido")
+		return nil, 401, errors.New("cabeçalho " + tsHeader + " ausente ou inválido")
 	}
 	if d := time.Since(time.Unix(ts, 0)); d > webhookTolerance || d < -webhookTolerance {
 		return nil, 401, errors.New("horário fora da tolerância de 5 minutos (confira o NTP dos dois servidores)")
 	}
-	sig := strings.TrimPrefix(strings.TrimSpace(r.Header.Get("X-QL-Signature")), "sha256=")
+	sig := strings.TrimPrefix(strings.TrimSpace(r.Header.Get(sigHeader)), "sha256=")
 	got, err := hex.DecodeString(sig)
 	if err != nil || len(got) != sha256.Size {
-		return nil, 401, errors.New("cabeçalho X-QL-Signature ausente ou inválido")
+		return nil, 401, errors.New("cabeçalho " + sigHeader + " ausente ou inválido")
 	}
 	mac := hmac.New(sha256.New, []byte(cfg.Secret))
 	mac.Write([]byte(tsStr + "."))
@@ -115,6 +121,10 @@ func (s *Server) netquasarDevices(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, code, err.Error())
 		return
 	}
+	if isNativeNetQuasar(r) {
+		s.netquasarNative(w, r, body, ip)
+		return
+	}
 	var in webhookBody
 	if err := json.Unmarshal(body, &in); err != nil {
 		s.Store.LogWebhook(r.Context(), "", false, 0, "JSON inválido", ip)
@@ -154,7 +164,107 @@ func (s *Server) netquasarDevices(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.Ingest.ReloadWhitelist(r.Context())
-	errText := strings.Join(res.Errors, "; ")
-	s.Store.LogWebhook(r.Context(), in.Event, len(res.Errors) == 0, count, errText, ip)
+	s.Store.LogWebhook(r.Context(), in.Event, len(res.Errors) == 0, count, summarize(res), ip)
 	writeJSON(w, 200, res)
+}
+
+// ---------------- webhook nativo do NetQuasar ----------------
+//
+// O NetQuasar (Integrações → Webhook de equipamentos) manda o cadastro completo de cada equipamento no formato
+// dele (docs/WEBHOOK-EQUIPAMENTOS.md no NetQuasar). Basta cadastrar lá a URL e o segredo do Quasar Logs.
+//
+//	device.created / device.updated → cria/atualiza (operational_mode «Ativo» = na whitelist; os outros saem)
+//	device.deleted                  → desativa (o histórico de logs continua)
+//	devices.sync                    → lotes de 200 com o mesmo sync_id; no último (last_page) desativa quem não veio
+//	webhook.test                    → só confirma (aparece em Últimos recebimentos)
+
+func isNativeNetQuasar(r *http.Request) bool {
+	return r.Header.Get("X-NetQuasar-Signature") != ""
+}
+
+type nativeBody struct {
+	Event    string           `json:"event"`
+	Device   *store.NQDevice  `json:"device"`
+	Devices  []store.NQDevice `json:"devices"`
+	SyncID   string           `json:"sync_id"`
+	Page     int              `json:"page"`
+	Pages    int              `json:"pages"`
+	LastPage bool             `json:"last_page"`
+}
+
+func (s *Server) netquasarNative(w http.ResponseWriter, r *http.Request, body []byte, ip string) {
+	var in nativeBody
+	if err := json.Unmarshal(body, &in); err != nil {
+		s.Store.LogWebhook(r.Context(), "", false, 0, "JSON inválido", ip)
+		writeErr(w, 400, "JSON inválido: "+err.Error())
+		return
+	}
+	if in.Event == "" {
+		in.Event = r.Header.Get("X-NetQuasar-Event")
+	}
+	cfg := s.Settings.Get().NetQuasar
+	var res store.SyncResult
+	var err error
+	count := 0
+	event := in.Event
+	switch in.Event {
+	case "webhook.test":
+		s.Store.LogWebhook(r.Context(), "webhook.test", true, 0, "", ip)
+		writeJSON(w, 200, map[string]any{"ok": true, "system": "quasar-logs", "message": "Quasar Logs recebeu o teste do webhook.", "time": time.Now().UTC()})
+		return
+	case "device.created", "device.updated":
+		if in.Device == nil {
+			s.Store.LogWebhook(r.Context(), in.Event, false, 0, "sem o campo device", ip)
+			writeErr(w, 400, "sem o campo device")
+			return
+		}
+		count = 1
+		res, err = s.Store.UpsertFromNetQuasar(r.Context(), []store.SyncDevice{in.Device.ToSync()}, false, false)
+	case "device.deleted":
+		if in.Device == nil || in.Device.ID == "" {
+			s.Store.LogWebhook(r.Context(), in.Event, false, 0, "sem o campo device.id", ip)
+			writeErr(w, 400, "sem o campo device.id")
+			return
+		}
+		count = 1
+		res.Errors = []string{}
+		res.Disabled, err = s.Store.DisableFromNetQuasar(r.Context(), []string{in.Device.ID})
+	case "devices.sync":
+		list := make([]store.SyncDevice, 0, len(in.Devices))
+		for _, d := range in.Devices {
+			list = append(list, d.ToSync())
+		}
+		count = len(list)
+		if in.Pages > 0 {
+			event = "devices.sync " + strconv.Itoa(in.Page) + "/" + strconv.Itoa(in.Pages)
+		}
+		if in.SyncID == "" { // sem sync_id: trata como lista completa num lote só
+			res, err = s.Store.UpsertFromNetQuasar(r.Context(), list, true, cfg.DisableMissingSync)
+		} else {
+			res, err = s.Store.SyncPageFromNetQuasar(r.Context(), list, in.SyncID, in.LastPage, cfg.DisableMissingSync)
+		}
+	default:
+		// evento novo do NetQuasar que o Quasar Logs ainda não usa: responde 200 para não gerar novas tentativas
+		s.Store.LogWebhook(r.Context(), in.Event, true, 0, "evento ignorado (não usado pelo Quasar Logs)", ip)
+		writeJSON(w, 200, map[string]any{"ok": true, "ignored": true})
+		return
+	}
+	if err != nil {
+		s.Store.LogWebhook(r.Context(), event, false, count, err.Error(), ip)
+		serverErr(w, err)
+		return
+	}
+	s.Ingest.ReloadWhitelist(r.Context())
+	s.Store.LogWebhook(r.Context(), event, len(res.Errors) == 0, count, summarize(res), ip)
+	writeJSON(w, 200, res)
+}
+
+// summarize: texto curto para o histórico (erros e, se houver, quantos vieram sem IP).
+func summarize(res store.SyncResult) string {
+	parts := []string{}
+	if res.Skipped > 0 {
+		parts = append(parts, strconv.Itoa(res.Skipped)+" sem IP (ignorados)")
+	}
+	parts = append(parts, res.Errors...)
+	return strings.Join(parts, "; ")
 }

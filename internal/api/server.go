@@ -19,7 +19,9 @@ import (
 
 	"github.com/Kallebe-Assis/QuasarLogs/internal/config"
 	"github.com/Kallebe-Assis/QuasarLogs/internal/ingest"
+	"github.com/Kallebe-Assis/QuasarLogs/internal/license"
 	"github.com/Kallebe-Assis/QuasarLogs/internal/maint"
+	"github.com/Kallebe-Assis/QuasarLogs/internal/nat"
 	"github.com/Kallebe-Assis/QuasarLogs/internal/settings"
 	"github.com/Kallebe-Assis/QuasarLogs/internal/store"
 	"github.com/Kallebe-Assis/QuasarLogs/internal/system"
@@ -35,14 +37,17 @@ type Server struct {
 	Settings *settings.Manager
 	Ingest   *ingest.Ingester
 	Maint    *maint.Worker
+	Nat      *nat.Aggregator
 	Sys      *system.System
-	Web      fs.FS // conteúdo de web/dist (pode ser nil no desenvolvimento)
+	License  *license.Manager // licença da Central NQ (nil = desligada)
+	Web      fs.FS            // conteúdo de web/dist (pode ser nil no desenvolvimento)
 
 	loginMu   sync.Mutex
 	loginFail map[string][]time.Time
 	setupMu   sync.Mutex // impede dois "primeiro administrador" ao mesmo tempo
 	nonceMu   sync.Mutex
 	nonces    map[string]time.Time
+	pullMu    sync.Mutex // uma importação do NetQuasar por vez
 }
 
 type ctxKey int
@@ -64,6 +69,9 @@ func (s *Server) Router() http.Handler {
 
 	r.Route("/api/v1", func(r chi.Router) {
 		r.Use(middleware.NoCache)
+		r.Use(s.licenseGate)
+		r.Get("/license/status", s.licenseStatus)
+		r.Post("/license/refresh", s.licenseRefresh)
 		r.Get("/health", s.health)
 		r.Get("/setup/status", s.setupStatus)
 		r.Post("/setup", s.setup)
@@ -85,6 +93,9 @@ func (s *Server) Router() http.Handler {
 			r.Get("/devices", s.listDevices)
 			r.Get("/devices/unknown", s.listUnknown)
 			r.Get("/meta", s.meta)
+			r.Get("/nat", s.natSearch)
+			r.Get("/nat/export", s.natExport)
+			r.Get("/nat/status", s.natStatus)
 
 			r.Group(func(r chi.Router) {
 				r.Use(requireAdmin)
@@ -99,8 +110,10 @@ func (s *Server) Router() http.Handler {
 				r.Put("/settings/syslog", s.putSyslog)
 				r.Put("/settings/retention", s.putRetention)
 				r.Put("/settings/netquasar", s.putNetQuasar)
+				r.Put("/settings/nat", s.putNat)
 				r.Post("/settings/netquasar/secret", s.rotateSecret)
 				r.Get("/settings/netquasar/deliveries", s.webhookDeliveries)
+				r.Post("/settings/netquasar/pull", s.netquasarPullNow)
 
 				r.Get("/system", s.systemInfo)
 				r.Post("/system/rsyslog/apply", s.rsyslogApply)

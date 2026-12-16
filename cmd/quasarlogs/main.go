@@ -24,7 +24,9 @@ import (
 	"github.com/Kallebe-Assis/QuasarLogs/internal/config"
 	"github.com/Kallebe-Assis/QuasarLogs/internal/db"
 	"github.com/Kallebe-Assis/QuasarLogs/internal/ingest"
+	"github.com/Kallebe-Assis/QuasarLogs/internal/license"
 	"github.com/Kallebe-Assis/QuasarLogs/internal/maint"
+	"github.com/Kallebe-Assis/QuasarLogs/internal/nat"
 	"github.com/Kallebe-Assis/QuasarLogs/internal/settings"
 	"github.com/Kallebe-Assis/QuasarLogs/internal/store"
 	"github.com/Kallebe-Assis/QuasarLogs/internal/system"
@@ -80,7 +82,13 @@ func main() {
 	auditFn := func(c context.Context, action string, detail map[string]any) {
 		st.Audit(c, nil, "sistema", action, detail, "")
 	}
+	// NAT por conexão (CGNAT): agrupado em nat_sessions em vez de uma linha por conexão
+	natAgg := nat.New(pool, cfg.DataDir, auditFn)
+	natAgg.Configure(sm.Get().Nat.Mode, sm.Get().Nat.WindowMinutes)
+	ing.SetNat(natAgg)
+
 	mw := maint.New(pool, sm, cfg.DiskPath, auditFn)
+	mw.SetNat(natAgg)
 	mw.RunOnce(ctx) // cria as partições antes de começar a gravar
 
 	// mantém o rsyslog alinhado com as configurações (também leva ajustes de versões novas)
@@ -92,6 +100,11 @@ func main() {
 		}
 	}
 
+	// o agrupador de NAT só encerra depois da ingestão (para gravar o que ainda chegar)
+	natCtx, natStop := context.WithCancel(context.Background())
+	natDone := make(chan struct{})
+	go func() { natAgg.Run(natCtx); close(natDone) }()
+
 	ingestDone := make(chan struct{})
 	go func() {
 		if err := ing.Run(ctx); err != nil {
@@ -102,8 +115,13 @@ func main() {
 	}()
 	go mw.Run(ctx)
 
-	srv := &api.Server{Cfg: cfg, Pool: pool, Store: st, Settings: sm, Ingest: ing, Maint: mw, Sys: sys, Web: web.FS()}
+	// licença da Central NQ: primeiro check-in (até 15 s) antes de abrir a interface; depois a cada 5 min
+	lic := license.New(cfg.DataDir, buildinfo.Version)
+	lic.Start(ctx)
+
+	srv := &api.Server{Cfg: cfg, Pool: pool, Store: st, Settings: sm, Ingest: ing, Maint: mw, Nat: natAgg, Sys: sys, Web: web.FS(), License: lic}
 	httpSrv := &http.Server{Addr: cfg.HTTPAddr, Handler: srv.Router(), ReadHeaderTimeout: 15 * time.Second}
+	go srv.RunNetQuasarPull(ctx) // importação periódica do NetQuasar (export.json), se configurada
 	go func() {
 		log.Printf("interface web em %s", cfg.HTTPAddr)
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -121,6 +139,12 @@ func main() {
 	case <-ingestDone:
 	case <-time.After(20 * time.Second):
 		log.Printf("ingest não terminou a tempo")
+	}
+	natStop()
+	select {
+	case <-natDone:
+	case <-time.After(15 * time.Second):
+		log.Printf("nat: não terminou a gravação a tempo")
 	}
 }
 

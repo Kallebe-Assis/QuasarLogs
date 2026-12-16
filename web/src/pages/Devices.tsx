@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
-import { Link, useSearchParams } from "react-router-dom";
-import { BookOpen, Check as CheckIcon, Pencil, Plus, RefreshCw, ShieldQuestion, Trash2, Router } from "lucide-react";
+import { Link, Navigate, useSearchParams } from "react-router-dom";
+import { Check as CheckIcon, Pencil, Plus, RefreshCw, ShieldQuestion, Trash2, Router } from "lucide-react";
 import { api, Device, fmtDateTime, fmtNumber, KINDS, matchText, timeAgo, UnknownSource } from "../api";
 import {
   Alert,
@@ -44,13 +44,10 @@ export default function Devices() {
         <button className={tab === "desconhecidos" ? "active" : ""} onClick={() => go("desconhecidos")}>
           <ShieldQuestion size={15} /> Desconhecidos
         </button>
-        <button className={tab === "como-configurar" ? "active" : ""} onClick={() => go("como-configurar")}>
-          <BookOpen size={15} /> Como configurar o equipamento
-        </button>
       </div>
       {tab === "autorizados" && <Authorized />}
       {tab === "desconhecidos" && <Unknown />}
-      {tab === "como-configurar" && <Guide />}
+      {tab === "como-configurar" && <Navigate to="/configuracoes/como-configurar" replace />}
     </div>
   );
 }
@@ -95,7 +92,7 @@ function Authorized() {
     () =>
       (data ?? []).filter(
         (d) =>
-          matchText(q, d.name, d.ip, d.vendor, d.description, d.last_hostname, KINDS[d.kind], d.external_id) &&
+          matchText(q, d.name, d.ip, (d.extra_ips ?? []).join(" "), d.vendor, d.description, d.last_hostname, KINDS[d.kind], d.external_id) &&
           (!fStatus || status(d, silentHours).key === fStatus) &&
           (!fKind || d.kind === fKind) &&
           (!fSource || d.source === fSource),
@@ -232,6 +229,11 @@ function Authorized() {
                       </td>
                       <td className="mono">
                         <Highlight text={d.ip} terms={q.split(/\s+/)} />
+                        {(d.extra_ips?.length ?? 0) > 0 && (
+                          <div className="hint" title="IPs extras do NetQuasar: também autorizados a mandar logs por este equipamento">
+                            + {d.extra_ips!.join(", ")}
+                          </div>
+                        )}
                       </td>
                       <td>{KINDS[d.kind] ?? d.kind}</td>
                       <td>{d.source === "netquasar" ? <span className="badge info">NetQuasar</span> : <span className="badge muted">Manual</span>}</td>
@@ -462,7 +464,8 @@ function Unknown() {
   );
 }
 
-function Guide() {
+// Guia exibido em Configurações → Como configurar o equipamento.
+export function Guide() {
   const { meta } = useMeta();
   const ip = window.location.hostname;
   const snippets: { title: string; code: string; note?: string }[] = [

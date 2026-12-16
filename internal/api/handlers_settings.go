@@ -47,6 +47,9 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 	} else {
 		a.NetQuasar.Secret = maskSecret(a.NetQuasar.Secret)
 	}
+	if a.NetQuasar.APIKey != "" {
+		a.NetQuasar.APIKey = maskSecret(a.NetQuasar.APIKey)
+	}
 	writeJSON(w, 200, map[string]any{
 		"settings":    a,
 		"webhook_url": s.webhookURL(r),
@@ -174,6 +177,14 @@ func (s *Server) putNetQuasar(w http.ResponseWriter, r *http.Request) {
 	}
 	cur := s.Settings.Get().NetQuasar
 	in.Secret = cur.Secret // o segredo só muda pelo botão "gerar novo"
+	in.APIKey = strings.TrimSpace(in.APIKey)
+	if strings.Contains(in.APIKey, "•") { // veio mascarada da tela: mantém a atual
+		in.APIKey = cur.APIKey
+	}
+	if in.PullHours < 0 || in.PullHours > 168 {
+		writeErr(w, 400, "intervalo para puxar do NetQuasar: de 0 (desligado) a 168 horas")
+		return
+	}
 	in.NetQuasarURL = strings.TrimRight(strings.TrimSpace(in.NetQuasarURL), "/")
 	if in.NetQuasarURL != "" {
 		if u, err := url.Parse(in.NetQuasarURL); err != nil || u.Host == "" {
@@ -201,8 +212,12 @@ func (s *Server) putNetQuasar(w http.ResponseWriter, r *http.Request) {
 		serverErr(w, err)
 		return
 	}
-	s.record(r, "config.integracao_netquasar", map[string]any{"ativa": in.Enabled, "origens": clean})
+	s.record(r, "config.integracao_netquasar", map[string]any{"ativa": in.Enabled, "origens": clean,
+		"url_netquasar": in.NetQuasarURL, "puxar_horas": in.PullHours, "chave_api": in.APIKey != ""})
 	in.Secret = maskSecret(in.Secret)
+	if in.APIKey != "" {
+		in.APIKey = maskSecret(in.APIKey)
+	}
 	writeJSON(w, 200, in)
 }
 
@@ -255,6 +270,7 @@ func (s *Server) systemInfo(w http.ResponseWriter, r *http.Request) {
 		"disk":             map[string]any{"percent": pct, "total": total, "free": free},
 		"partitions":       parts,
 		"ingest":           s.Ingest.Stats(),
+		"nat":              map[string]any{"stats": s.Nat.Stats(), "storage": s.Maint.NatStorage()},
 		"maintenance":      s.Maint.Last(),
 		"services":         map[string]string{"rsyslog": rsyslog, "quasarlogs": ql},
 		"rsyslog_in_sync":  s.Sys.RsyslogInSync(s.Settings.Get().Syslog),

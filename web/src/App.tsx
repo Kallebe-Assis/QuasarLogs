@@ -1,23 +1,30 @@
 import { ReactNode, useCallback, useEffect, useState } from "react";
 import { Navigate, NavLink, Route, Routes, useLocation } from "react-router-dom";
-import { FileText, KeyRound, LayoutDashboard, LogOut, Moon, Router, Settings as SettingsIcon, Sun } from "lucide-react";
-import { api, Meta, setTimezone } from "./api";
+import { ArrowLeftRight, FileText, KeyRound, LayoutDashboard, LogOut, Moon, Router, Settings as SettingsIcon, Sun } from "lucide-react";
+import { api, LicenseStatus, Meta, setTimezone } from "./api";
 import { ErrorBoundary, Loading, MetaContext, useMeta } from "./components/ui";
 import { Login, Setup } from "./pages/Auth";
 import Dashboard from "./pages/Dashboard";
 import Logs from "./pages/Logs";
+import Nat from "./pages/Nat";
 import Devices from "./pages/Devices";
 import Settings from "./pages/Settings";
 import ConfirmNetwork from "./pages/ConfirmNetwork";
 import { ChangePassword } from "./pages/Users";
+import LicenseBlocked from "./pages/LicenseBlocked";
 
 export default function App() {
   const loc = useLocation();
   const [meta, setMeta] = useState<Meta | null>(null);
-  const [state, setState] = useState<"loading" | "setup" | "login" | "ready">("loading");
+  const [state, setState] = useState<"loading" | "setup" | "login" | "ready" | "blocked">("loading");
+  const [lic, setLic] = useState<LicenseStatus | null>(null);
 
   const load = useCallback(async () => {
     try {
+      // licença da Central NQ bloqueada: tela de bloqueio antes de tudo
+      const ls = await api.get<LicenseStatus>("/license/status").catch(() => null);
+      setLic(ls);
+      if (ls && ls.enabled && !ls.allowed) return setState("blocked");
       const st = await api.get<{ needs_setup: boolean; system_name: string }>("/setup/status");
       document.title = st.system_name || "Quasar Logs";
       if (st.needs_setup) return setState("setup");
@@ -33,13 +40,37 @@ export default function App() {
   useEffect(() => {
     load();
     const h = () => setState("login");
+    const b = () => load(); // a API respondeu license_blocked: relê o estado e mostra a tela de bloqueio
     window.addEventListener("ql:unauthorized", h);
-    return () => window.removeEventListener("ql:unauthorized", h);
+    window.addEventListener("ql:license-blocked", b);
+    // a licença pode ser bloqueada com a tela aberta: confere a cada 5 min
+    const t = window.setInterval(async () => {
+      const ls = await api.get<LicenseStatus>("/license/status").catch(() => null);
+      if (ls && ls.enabled && !ls.allowed) {
+        setLic(ls);
+        setState("blocked");
+      }
+    }, 5 * 60 * 1000);
+    return () => {
+      window.removeEventListener("ql:unauthorized", h);
+      window.removeEventListener("ql:license-blocked", b);
+      window.clearInterval(t);
+    };
   }, [load]);
 
   // a confirmação de rede funciona sem login (o IP mudou e a sessão ficou no endereço antigo)
   if (loc.pathname === "/confirmar-rede") return <ConfirmNetwork />;
   if (state === "loading") return <Loading />;
+  if (state === "blocked" && lic)
+    return (
+      <LicenseBlocked
+        st={lic}
+        onChange={(s) => {
+          setLic(s);
+          if (s.allowed) load();
+        }}
+      />
+    );
   if (state === "setup") return <Setup onDone={load} />;
   if (state === "login") return <Login onDone={load} />;
 
@@ -50,6 +81,7 @@ export default function App() {
         <Routes>
           <Route path="/" element={<Dashboard />} />
           <Route path="/logs" element={<Logs />} />
+          <Route path="/nat" element={<Nat />} />
           <Route path="/equipamentos" element={<Devices />} />
           <Route path="/configuracoes/*" element={<Settings />} />
           <Route path="*" element={<Navigate to="/" replace />} />
@@ -93,6 +125,9 @@ function Shell({ children }: { children: ReactNode }) {
           </NavLink>
           <NavLink to="/logs">
             <FileText size={17} /> Logs
+          </NavLink>
+          <NavLink to="/nat">
+            <ArrowLeftRight size={17} /> NAT (CGNAT)
           </NavLink>
           <NavLink to="/equipamentos">
             <Router size={17} /> Equipamentos

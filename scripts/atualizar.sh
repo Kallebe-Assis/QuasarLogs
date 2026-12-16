@@ -165,6 +165,7 @@ install -m 0755 -o root -g root "$PKG/deploy/helper/ql-helper" "$APP/bin/ql-help
 for s in instalar.sh atualizar.sh desinstalar.sh verificar.sh lib.sh; do install -m 0750 "$PKG/$s" "$APP/$s" || { erro "falha ao copiar $s"; reverter; }; done
 cp "$PKG/VERSION" "$APP/VERSION"
 ok "scripts de manutenção atualizados"
+gravar_licenca # chave da Central NQ (vem da Central na atualização; mantém a atual se não vier)
 install -m 0440 "$PKG/deploy/sudoers/quasarlogs" "$SUDOERS" && visudo -cf "$SUDOERS" >/dev/null 2>&1 \
   && ok "regra sudo atualizada e validada" || { erro "regra sudo inválida"; reverter; }
 install -m 0644 "$PKG/deploy/systemd/quasarlogs.service" "$UNIT" && systemctl daemon-reload \

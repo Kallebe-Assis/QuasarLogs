@@ -1,5 +1,5 @@
 import { Component, createContext, ErrorInfo, ReactNode, useCallback, useContext, useEffect, useMemo, useState } from "react";
-import { AlertTriangle, ArrowDown, ArrowUp, CheckCircle2, Info, Loader2, Search, X, XCircle } from "lucide-react";
+import { AlertTriangle, ArrowDown, ArrowUp, CheckCircle2, Info, Search, X, XCircle } from "lucide-react";
 import { Meta, SEVERITIES } from "../api";
 
 // ---------- contexto da sessão ----------
@@ -69,16 +69,28 @@ export function Alert({ kind, children }: { kind: "info" | "warn" | "bad" | "ok"
   );
 }
 
+// Spinner: anel com degradê girando (botões e textos).
 export function Spinner({ size = 16 }: { size?: number }) {
-  return <Loader2 size={size} className="spin" />;
+  return <span className="ql-spin" style={{ width: size, height: size }} aria-label="carregando" role="status" />;
 }
 
-export function Loading() {
+// Loading: carregamento de tela/lista — órbita com núcleo pulsando e texto.
+export function Loading({ label = "Carregando…", compact = false }: { label?: string; compact?: boolean }) {
   return (
-    <div className="empty">
-      <Spinner size={22} />
+    <div className={`ql-loading ${compact ? "compact" : ""}`} role="status">
+      <div className="ql-orbit">
+        <span className="ring r1" />
+        <span className="ring r2" />
+        <span className="core" />
+      </div>
+      {label && <span className="ql-loading-label">{label}</span>}
     </div>
   );
+}
+
+// LoadBar: faixa fina animada no topo de um cartão enquanto ele atualiza.
+export function LoadBar({ active }: { active: boolean }) {
+  return <div className={`ql-loadbar ${active ? "on" : ""}`} />;
 }
 
 export function SevBadge({ n }: { n: number }) {

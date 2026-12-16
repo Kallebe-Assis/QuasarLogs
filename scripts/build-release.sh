@@ -21,7 +21,7 @@ echo "==> Interface (web/)"
 echo "==> Binário linux/amd64 $VERSION ($COMMIT)"
 rm -rf "$OUT"; mkdir -p "$OUT/bin"
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
-  -ldflags "-s -w -X github.com/Kallebe-Assis/QuasarLogs/internal/buildinfo.Version=$VERSION -X github.com/Kallebe-Assis/QuasarLogs/internal/buildinfo.Commit=$COMMIT -X github.com/Kallebe-Assis/QuasarLogs/internal/buildinfo.BuildDate=$DATE" \
+  -ldflags "-s -w -X github.com/Kallebe-Assis/QuasarLogs/internal/buildinfo.Version=$VERSION -X github.com/Kallebe-Assis/QuasarLogs/internal/buildinfo.Commit=$COMMIT -X github.com/Kallebe-Assis/QuasarLogs/internal/buildinfo.BuildDate=$DATE -X github.com/Kallebe-Assis/QuasarLogs/internal/license.Enforce=true" \
   -o "$OUT/bin/quasarlogs" ./cmd/quasarlogs
 
 echo "==> Montando o pacote"
