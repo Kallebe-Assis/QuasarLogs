@@ -106,7 +106,7 @@ pg() { (cd / && sudo -u postgres "$@"); }
 pgq() { pg psql -qtAX -d "${2:-postgres}" -c "$1" 2>/dev/null; }
 
 env_get() { grep -E "^$1=" "$ENVF" 2>/dev/null | head -1 | cut -d= -f2-; }
-http_port() { local a; a="$(env_get QL_HTTP_ADDR)"; a="${a##*:}"; echo "${a:-80}"; }
+http_port() { local a; a="$(env_get QL_HTTP_ADDR)"; a="${a##*:}"; echo "${a:-7070}"; }
 
 # porta_ocupada PORTA tcp|udp  -> imprime o nome do processo que escuta, vazio se livre
 porta_dono() {

@@ -14,7 +14,7 @@ equipamentos ──syslog UDP/TCP 514──▶ rsyslog ──JSON por TCP local 
                                      (fila em disco: se o                (whitelist,            (tabela particionada
                                       quasarlogs parar, nada se perde)    lotes de 2000)          por dia)
 NetQuasar ──webhook assinado (HMAC)──▶ quasarlogs: cadastra/atualiza equipamentos ativos = whitelist
-navegador ──HTTP :80──▶ quasarlogs: interface React embutida + API /api/v1
+navegador ──HTTP :7070──▶ quasarlogs: interface React embutida + API /api/v1
 ```
 
 - **rsyslog** faz a recepção pesada (UDP/TCP, buffers, fila em disco). O arquivo dele
@@ -34,7 +34,7 @@ navegador ──HTTP :80──▶ quasarlogs: interface React embutida + API /ap
 ```bash
 tar -xzf quasarlogs-0.1.0-linux-amd64.tar.gz
 cd quasarlogs-0.1.0-linux-amd64
-bash instalar.sh               # interface na porta 80  (ou: bash instalar.sh --porta 8080)
+bash instalar.sh               # interface na porta 7070  (ou: bash instalar.sh --porta 8080)
 ```
 
 3. Abra `http://IP-DO-CONTÊINER` e crie o administrador (primeiro acesso).

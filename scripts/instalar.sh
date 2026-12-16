@@ -2,7 +2,7 @@
 # Instalador do Quasar Logs para Debian 12 (contêiner LXC ou VM).
 #
 # Uso (como root, dentro da pasta do pacote extraído):
-#   bash instalar.sh                # interface na porta 80
+#   bash instalar.sh                # interface na porta 7070
 #   bash instalar.sh --porta 8080   # interface em outra porta
 #
 # Pode rodar de novo sem perder nada: mantém senha do banco, dados e configurações.
@@ -22,7 +22,7 @@ while [[ $# -gt 0 ]]; do
 done
 # reinstalação mantém a porta já configurada
 [[ -z "$PORTA" && -f "$ENVF" ]] && PORTA="$(http_port)"
-PORTA="${PORTA:-80}"
+PORTA="${PORTA:-7070}"
 [[ "$PORTA" =~ ^[0-9]+$ ]] && (( PORTA >= 1 && PORTA <= 65535 )) || { echo "porta inválida: $PORTA"; exit 1; }
 
 [[ $EUID -eq 0 ]] || { echo "rode como root (use: su -)"; exit 1; }

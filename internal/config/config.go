@@ -11,7 +11,7 @@ import (
 
 type Config struct {
 	DatabaseURL string // QL_DATABASE_URL
-	HTTPAddr    string // QL_HTTP_ADDR (padrão :80)
+	HTTPAddr    string // QL_HTTP_ADDR (padrão :7070)
 	IngestAddr  string // QL_INGEST_ADDR: onde o rsyslog entrega os logs (padrão 127.0.0.1:10514)
 	DataDir     string // QL_DATA_DIR (padrão /var/lib/quasarlogs)
 	Helper      string // QL_HELPER: script com sudo para ações de root (vazio = indisponível)
@@ -28,7 +28,7 @@ func Load() Config {
 	loadDotEnv("/etc/quasarlogs/quasarlogs.env") // permite usar o binário na linha de comando como root
 	c := Config{
 		DatabaseURL: env("QL_DATABASE_URL", "postgres://quasarlogs:quasarlogs@127.0.0.1:5432/quasarlogs?sslmode=disable"),
-		HTTPAddr:    env("QL_HTTP_ADDR", ":80"),
+		HTTPAddr:    env("QL_HTTP_ADDR", ":7070"),
 		IngestAddr:  env("QL_INGEST_ADDR", "127.0.0.1:10514"),
 		DataDir:     env("QL_DATA_DIR", "/var/lib/quasarlogs"),
 		Helper:      env("QL_HELPER", ""),
