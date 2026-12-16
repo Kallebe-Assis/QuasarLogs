@@ -1,0 +1,838 @@
+import { useEffect, useMemo, useState } from "react";
+import { NavLink, Navigate, Route, Routes } from "react-router-dom";
+import { Copy, Eye, Globe, HardDrive, Link2, Network, RefreshCw, Save, Server, SlidersHorizontal, Users, Radio } from "lucide-react";
+import { api, fmtBytes, fmtDateTime, fmtNumber, IngestStats, matchText, Settings as S, SettingsResponse } from "../api";
+import { Alert, Check, Field, Highlight, Loading, NoResults, SearchBar, Spinner, useConfirm, useLoad, useMeta, useToast } from "../components/ui";
+import { UsersTab } from "./Users";
+
+const TABS = [
+  { path: "geral", label: "Geral", icon: SlidersHorizontal },
+  { path: "coleta", label: "Coleta (Syslog)", icon: Radio },
+  { path: "retencao", label: "Retenção", icon: HardDrive },
+  { path: "integracao", label: "Integração NetQuasar", icon: Link2 },
+  { path: "rede", label: "Rede", icon: Network },
+  { path: "usuarios", label: "Usuários", icon: Users },
+  { path: "sistema", label: "Sistema", icon: Server },
+];
+
+export default function Settings() {
+  const { data, error, reload, setData } = useLoad(() => api.get<SettingsResponse>("/settings"));
+  return (
+    <div className="page">
+      <div className="page-head">
+        <div>
+          <h1>Configurações</h1>
+          <p>Tudo o que dá para ajustar sem abrir a linha de comando.</p>
+        </div>
+      </div>
+      <div className="tabs">
+        {TABS.map((t) => (
+          <NavLink key={t.path} to={`/configuracoes/${t.path}`}>
+            <t.icon size={15} /> {t.label}
+          </NavLink>
+        ))}
+      </div>
+      {error && <Alert kind="bad">{error}</Alert>}
+      {!data ? (
+        <Loading />
+      ) : (
+        <Routes>
+          <Route index element={<Navigate to="geral" replace />} />
+          <Route path="geral" element={<General s={data} onSaved={reload} />} />
+          <Route path="coleta" element={<Collect s={data} onSaved={reload} />} />
+          <Route path="retencao" element={<Retention s={data} onSaved={reload} />} />
+          <Route path="integracao" element={<Integration s={data} onSaved={reload} setData={setData} />} />
+          <Route path="rede" element={<NetworkTab />} />
+          <Route path="usuarios" element={<UsersTab />} />
+          <Route path="sistema" element={<SystemTab />} />
+          <Route path="*" element={<Navigate to="geral" replace />} />
+        </Routes>
+      )}
+    </div>
+  );
+}
+
+type TabProps = { s: SettingsResponse; onSaved: () => void };
+
+function useSave<T>(path: string, onSaved: () => void) {
+  const toast = useToast();
+  const [busy, setBusy] = useState(false);
+  const save = async (body: T) => {
+    setBusy(true);
+    try {
+      const r = await api.put<any>(path, body);
+      toast("ok", "Configuração salva");
+      onSaved();
+      return r;
+    } catch (e: any) {
+      toast("err", e.message);
+      return null;
+    } finally {
+      setBusy(false);
+    }
+  };
+  return { busy, save };
+}
+
+function SaveButton({ busy, onClick }: { busy: boolean; onClick: () => void }) {
+  return (
+    <button className="btn primary" onClick={onClick} disabled={busy}>
+      {busy ? <Spinner size={14} /> : <Save size={14} />} Salvar
+    </button>
+  );
+}
+
+// ---------------- Geral ----------------
+
+function General({ s, onSaved }: TabProps) {
+  const { reload } = useMeta();
+  const [f, setF] = useState<S["general"]>(s.settings.general);
+  const { busy, save } = useSave<S["general"]>("/settings/general", () => {
+    onSaved();
+    reload();
+  });
+  return (
+    <div className="card">
+      <div className="form-grid">
+        <Field label="Nome do sistema" hint="Aparece no menu e no título da página.">
+          <input value={f.system_name} onChange={(e) => setF({ ...f, system_name: e.target.value })} />
+        </Field>
+        <Field
+          label="URL pública (domínio)"
+          hint="Endereço pelo qual o sistema é acessado, ex.: https://logs.seuprovedor.com.br. Usada para montar a URL do webhook."
+        >
+          <input value={f.public_url} onChange={(e) => setF({ ...f, public_url: e.target.value })} placeholder="https://logs.seuprovedor.com.br" />
+        </Field>
+        <Field label="Fuso horário" hint="Usado para mostrar datas e na exportação.">
+          <select value={f.timezone} onChange={(e) => setF({ ...f, timezone: e.target.value })}>
+            {[
+              "America/Sao_Paulo",
+              "America/Manaus",
+              "America/Cuiaba",
+              "America/Porto_Velho",
+              "America/Rio_Branco",
+              "America/Belem",
+              "America/Fortaleza",
+              "America/Recife",
+              "America/Bahia",
+              "America/Noronha",
+              "UTC",
+            ].map((z) => (
+              <option key={z}>{z}</option>
+            ))}
+          </select>
+        </Field>
+        <Field label="Considerar silencioso após (horas)" hint="Equipamento ativo sem enviar logs há mais tempo que isso aparece como silencioso.">
+          <input type="number" min={1} max={720} value={f.silent_after_hours} onChange={(e) => setF({ ...f, silent_after_hours: Number(e.target.value) })} />
+        </Field>
+      </div>
+      <SaveButton busy={busy} onClick={() => save(f)} />
+    </div>
+  );
+}
+
+// ---------------- Coleta ----------------
+
+function Collect({ s, onSaved }: TabProps) {
+  const toast = useToast();
+  const [f, setF] = useState<S["syslog"]>(s.settings.syslog);
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<{ kind: "ok" | "bad"; text: string } | null>(null);
+  const ip = window.location.hostname;
+
+  const save = async () => {
+    setBusy(true);
+    setResult(null);
+    try {
+      const r = await api.put<any>("/settings/syslog", f);
+      if (r.rsyslog_error) setResult({ kind: "bad", text: "Salvo, mas o rsyslog não aceitou: " + r.rsyslog_error });
+      else if (r.rsyslog_applied) setResult({ kind: "ok", text: "Salvo e aplicado no rsyslog." });
+      else toast("ok", "Configuração salva");
+      onSaved();
+    } catch (e: any) {
+      toast("err", e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const apply = async () => {
+    setBusy(true);
+    try {
+      await api.post("/system/rsyslog/apply");
+      setResult({ kind: "ok", text: "Configuração aplicada no rsyslog." });
+      onSaved();
+    } catch (e: any) {
+      setResult({ kind: "bad", text: e.message });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <>
+      {!s.rsyslog.helper_available && (
+        <Alert kind="warn">Este ambiente não tem o helper do sistema instalado: as portas são salvas, mas não são aplicadas no rsyslog.</Alert>
+      )}
+      {s.rsyslog.helper_available && !s.rsyslog.in_sync && (
+        <Alert kind="warn">
+          O arquivo do rsyslog está diferente das configurações salvas.{" "}
+          <button className="btn sm" onClick={apply} disabled={busy}>
+            Aplicar agora
+          </button>
+        </Alert>
+      )}
+      {result && <Alert kind={result.kind}>{result.text}</Alert>}
+      <div className="card">
+        <h2>Portas de recebimento</h2>
+        <div className="form-grid">
+          <div>
+            <Check label="Receber por UDP (o padrão da maioria dos equipamentos)" checked={f.udp_enabled} onChange={(v) => setF({ ...f, udp_enabled: v })} />
+            <Field label="Porta UDP">
+              <input type="number" value={f.udp_port} disabled={!f.udp_enabled} onChange={(e) => setF({ ...f, udp_port: Number(e.target.value) })} />
+            </Field>
+          </div>
+          <div>
+            <Check label="Receber por TCP" checked={f.tcp_enabled} onChange={(v) => setF({ ...f, tcp_enabled: v })} />
+            <Field label="Porta TCP">
+              <input type="number" value={f.tcp_port} disabled={!f.tcp_enabled} onChange={(e) => setF({ ...f, tcp_port: Number(e.target.value) })} />
+            </Field>
+          </div>
+        </div>
+        <h2 className="mt">Segurança</h2>
+        <Check
+          label={
+            <>
+              <b>Whitelist ativa</b> — grava só os logs de equipamentos autorizados (recomendado)
+            </>
+          }
+          checked={f.whitelist_enabled}
+          onChange={(v) => setF({ ...f, whitelist_enabled: v })}
+        />
+        {!f.whitelist_enabled && <Alert kind="warn">Com a whitelist desligada, qualquer IP que enviar syslog para este servidor terá os logs gravados.</Alert>}
+        <p className="hint">
+          Os equipamentos devem enviar para <b className="mono">{ip}</b>. Ao salvar com portas diferentes, o rsyslog é reconfigurado e reiniciado na hora (a
+          configuração é validada antes; se der erro, a anterior é mantida).
+        </p>
+        <SaveButton busy={busy} onClick={save} />
+      </div>
+    </>
+  );
+}
+
+// ---------------- Retenção ----------------
+
+function Retention({ s, onSaved }: TabProps) {
+  const toast = useToast();
+  const [f, setF] = useState<S["retention"]>(s.settings.retention);
+  const { busy, save } = useSave<S["retention"]>("/settings/retention", onSaved);
+  const sys = useLoad(() => api.get<any>("/system"));
+  const [running, setRunning] = useState(false);
+
+  const run = async () => {
+    setRunning(true);
+    try {
+      const r = await api.post<any>("/system/maintenance");
+      const n = (r.dropped?.length ?? 0) + (r.disk_dropped?.length ?? 0);
+      toast(r.error ? "err" : "ok", r.error ? r.error : n ? `${n} dia(s) apagado(s)` : "Nada para apagar");
+      sys.reload();
+    } catch (e: any) {
+      toast("err", e.message);
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  const parts: { name: string; day: string; bytes: number; rows_estimate: number }[] = sys.data?.partitions ?? [];
+  return (
+    <>
+      <div className="card">
+        <div className="form-grid">
+          <Field label="Guardar logs por (dias)" hint="Os dias mais antigos que isso são apagados automaticamente (a cada 10 min).">
+            <input type="number" min={1} max={3650} value={f.days} onChange={(e) => setF({ ...f, days: Number(e.target.value) })} />
+          </Field>
+          <Field
+            label="Limite de uso do disco (%)"
+            hint="Se o disco passar disso, os dias mais antigos são apagados antes do prazo, para o servidor não travar."
+          >
+            <input type="number" min={50} max={98} value={f.max_disk_percent} onChange={(e) => setF({ ...f, max_disk_percent: Number(e.target.value) })} />
+          </Field>
+        </div>
+        <div className="btn-row">
+          <SaveButton busy={busy} onClick={() => save(f)} />
+          <button className="btn" onClick={run} disabled={running}>
+            {running ? <Spinner size={14} /> : <RefreshCw size={14} />} Executar limpeza agora
+          </button>
+        </div>
+      </div>
+      <div className="card">
+        <div className="row between">
+          <h2>Dias armazenados</h2>
+          {sys.data && (
+            <span className="hint">
+              Disco: {sys.data.disk.percent >= 0 ? `${sys.data.disk.percent.toFixed(0)}% usado` : "—"} · livre {fmtBytes(sys.data.disk.free)} · banco{" "}
+              {fmtBytes(sys.data.db_size)}
+            </span>
+          )}
+        </div>
+        {!sys.data ? (
+          <Loading />
+        ) : (
+          <div className="table-wrap" style={{ maxHeight: 360, overflow: "auto" }}>
+            <table className="tbl">
+              <thead>
+                <tr>
+                  <th>Dia (UTC)</th>
+                  <th className="right">Logs (estimativa)</th>
+                  <th className="right">Tamanho</th>
+                </tr>
+              </thead>
+              <tbody>
+                {[...parts].reverse().map((p) => (
+                  <tr key={p.name}>
+                    <td>{p.day.split("-").reverse().join("/")}</td>
+                    <td className="right">{fmtNumber(p.rows_estimate)}</td>
+                    <td className="right">{fmtBytes(p.bytes)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </>
+  );
+}
+
+// ---------------- Integração NetQuasar ----------------
+
+function Integration({ s, onSaved, setData }: TabProps & { setData: (d: SettingsResponse) => void }) {
+  const toast = useToast();
+  const { ask, dialog } = useConfirm();
+  const [f, setF] = useState<S["netquasar"]>(s.settings.netquasar);
+  const [ips, setIps] = useState((s.settings.netquasar.allowed_ips ?? []).join("\n"));
+  const [secret, setSecret] = useState(s.settings.netquasar.secret);
+  const { busy, save } = useSave<S["netquasar"]>("/settings/netquasar", onSaved);
+  const deliveries = useLoad(() => api.get<any[]>("/settings/netquasar/deliveries"));
+  const [dq, setDq] = useState("");
+  const [dRes, setDRes] = useState("");
+  const dList = useMemo(
+    () => (deliveries.data ?? []).filter((d) => matchText(dq, d.event, d.remote_ip, d.error) && (!dRes || String(d.ok) === dRes)),
+    [deliveries.data, dq, dRes],
+  );
+
+  const copy = (t: string) => navigator.clipboard?.writeText(t).then(() => toast("ok", "Copiado"));
+  const reveal = async () => {
+    const r = await api.get<SettingsResponse>("/settings?reveal=1");
+    setSecret(r.settings.netquasar.secret);
+  };
+  const rotate = async () => {
+    if (!(await ask("Gerar um segredo novo? O NetQuasar vai parar de sincronizar até você cadastrar o segredo novo nele.", true))) return;
+    const r = await api.post<{ secret: string }>("/settings/netquasar/secret");
+    setSecret(r.secret);
+    setData({ ...s, settings: { ...s.settings, netquasar: { ...s.settings.netquasar, secret: r.secret } } });
+    toast("ok", "Segredo novo gerado");
+  };
+
+  return (
+    <>
+      <div className="card">
+        <h2>Dados para cadastrar no NetQuasar</h2>
+        <Field label="URL do webhook">
+          <div className="secret">
+            <code>{s.webhook_url}</code>
+            <button className="btn sm" onClick={() => copy(s.webhook_url)}>
+              <Copy size={13} />
+            </button>
+          </div>
+        </Field>
+        {!s.settings.general.public_url && (
+          <Alert kind="info">
+            A URL acima usa o endereço que você está acessando agora. Se o NetQuasar chega por outro domínio/IP, defina a URL pública em Geral.
+          </Alert>
+        )}
+        <Field label="Segredo de assinatura (HMAC)" hint="O NetQuasar assina cada envio com este segredo; envios sem assinatura válida são recusados.">
+          <div className="secret">
+            <code>{secret}</code>
+            <button className="btn sm" onClick={reveal} title="Mostrar">
+              <Eye size={13} />
+            </button>
+            <button className="btn sm" onClick={() => copy(secret)} disabled={secret.includes("•")} title="Copiar">
+              <Copy size={13} />
+            </button>
+            <button className="btn sm danger" onClick={rotate}>
+              Gerar novo
+            </button>
+          </div>
+        </Field>
+      </div>
+
+      <div className="card">
+        <h2>Regras</h2>
+        <Check label="Aceitar sincronização do NetQuasar" checked={f.enabled} onChange={(v) => setF({ ...f, enabled: v })} />
+        <Check
+          label="Na sincronização completa, desativar equipamentos que não vierem na lista"
+          checked={f.disable_missing_on_sync}
+          onChange={(v) => setF({ ...f, disable_missing_on_sync: v })}
+        />
+        <div className="form-grid">
+          <Field label="URL do NetQuasar (referência)" hint="Opcional; só para registro.">
+            <input value={f.netquasar_url} onChange={(e) => setF({ ...f, netquasar_url: e.target.value })} placeholder="https://noc.seuprovedor.com.br" />
+          </Field>
+          <Field label="Aceitar só destas origens" hint="Um IP ou rede por linha. Vazio = qualquer origem (a assinatura continua obrigatória).">
+            <textarea rows={3} value={ips} onChange={(e) => setIps(e.target.value)} placeholder={"10.0.0.10\n192.168.0.0/24"} />
+          </Field>
+        </div>
+        <SaveButton
+          busy={busy}
+          onClick={() =>
+            save({
+              ...f,
+              allowed_ips: ips
+                .split(/[\n,]/)
+                .map((x) => x.trim())
+                .filter(Boolean),
+            })
+          }
+        />
+      </div>
+
+      <div className="card">
+        <div className="row between">
+          <h2>Últimos recebimentos</h2>
+          <button className="btn sm" onClick={deliveries.reload}>
+            <RefreshCw size={13} />
+          </button>
+        </div>
+        {!deliveries.data ? (
+          <Loading />
+        ) : deliveries.data.length === 0 ? (
+          <div className="empty">Nenhum envio do NetQuasar recebido ainda.</div>
+        ) : (
+          <>
+            <SearchBar value={dq} onChange={setDq} placeholder="Pesquisar evento, IP de origem ou erro..." shown={dList.length} total={deliveries.data.length}>
+              <select value={dRes} onChange={(e) => setDRes(e.target.value)}>
+                <option value="">Todos os resultados</option>
+                <option value="true">Só OK</option>
+                <option value="false">Só falhas</option>
+              </select>
+            </SearchBar>
+            {dList.length === 0 ? (
+              <NoResults
+                onClear={() => {
+                  setDq("");
+                  setDRes("");
+                }}
+              />
+            ) : (
+              <table className="tbl">
+                <thead>
+                  <tr>
+                    <th>Quando</th>
+                    <th>Evento</th>
+                    <th>Resultado</th>
+                    <th className="right">Equip.</th>
+                    <th>Origem</th>
+                    <th>Detalhe</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {dList.map((d, i) => (
+                    <tr key={i}>
+                      <td className="nowrap">{fmtDateTime(d.at)}</td>
+                      <td className="mono">{d.event || "—"}</td>
+                      <td>{d.ok ? <span className="badge ok">OK</span> : <span className="badge bad">Falhou</span>}</td>
+                      <td className="right">{d.devices}</td>
+                      <td className="mono">{d.remote_ip}</td>
+                      <td className="hint">{d.error}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </>
+        )}
+      </div>
+
+      <div className="card">
+        <h2>Formato do envio (para o desenvolvimento do NetQuasar)</h2>
+        <pre className="code">{`POST ${s.webhook_url}
+Content-Type: application/json
+X-QL-Timestamp: <unix em segundos>
+X-QL-Signature: sha256=<hex(HMAC-SHA256(segredo, timestamp + "." + corpo))>
+
+{"event":"device.upsert","device":{"external_id":"123","name":"OLT Centro","ipv4":"10.0.0.2",
+ "type":"olt","vendor":"Huawei","description":"POP Centro","status":"active"}}
+
+{"event":"device.delete","external_ids":["123"]}
+{"event":"devices.sync","devices":[ ...lista completa dos ativos... ]}`}</pre>
+        <p className="hint">
+          Teste de conexão: <span className="mono">POST …/api/v1/integrations/netquasar/ping</span> com a mesma assinatura. Detalhes em
+          docs/WEBHOOK-NETQUASAR.md.
+        </p>
+      </div>
+      {dialog}
+    </>
+  );
+}
+
+// ---------------- Rede ----------------
+
+interface NetState {
+  interfaces: { name: string; mac: string; up: boolean; addresses: string[] }[];
+  gateway: string;
+  gateway_iface: string;
+  dns: string[];
+  hostname: string;
+  managed_by_quasar: boolean;
+  modes: Record<string, string>;
+  pending?: { new_address: string; confirm_url: string; expires_at: string };
+  can_apply: boolean;
+}
+
+function NetworkTab() {
+  const toast = useToast();
+  const { ask, dialog } = useConfirm();
+  const { data, error, reload } = useLoad(() => api.get<NetState>("/network"));
+  const [f, setF] = useState({ iface: "", mode: "static", address: "", gateway: "", dns: "" });
+  const [busy, setBusy] = useState(false);
+  const [pending, setPending] = useState<{ token: string; url: string; expires: number; ip: string } | null>(null);
+  const [now, setNow] = useState(Date.now());
+
+  useEffect(() => {
+    if (!data || f.iface) return;
+    const iface = data.interfaces.find((i) => i.name === data.gateway_iface) ?? data.interfaces[0];
+    if (!iface) return;
+    setF({
+      iface: iface.name,
+      mode: data.modes[iface.name] === "dhcp" ? "dhcp" : "static",
+      address: iface.addresses.find((a) => !a.includes(":")) ?? "",
+      gateway: data.gateway,
+      dns: data.dns.join(", "),
+    });
+  }, [data, f.iface]);
+
+  useEffect(() => {
+    if (!pending) return;
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [pending]);
+
+  const apply = async () => {
+    const msg = (
+      <>
+        <p>
+          A rede será alterada para <b>{f.mode === "dhcp" ? "DHCP" : `${f.address} (gateway ${f.gateway})`}</b>.
+        </p>
+        <p>
+          Você terá <b>2 minutos</b> para abrir o endereço novo e confirmar. Sem confirmação, a rede anterior volta sozinha.
+        </p>
+        <p className="hint">
+          O IP passa a ser gerenciado por aqui: o Proxmox não sobrescreve mais a rede deste contêiner (mas continua mostrando o IP antigo na tela dele).
+        </p>
+      </>
+    );
+    if (!(await ask(msg))) return;
+    setBusy(true);
+    try {
+      const r = await api.post<any>("/network/apply", {
+        iface: f.iface,
+        mode: f.mode,
+        address: f.address,
+        gateway: f.gateway,
+        dns: f.dns.split(/[\s,]+/).filter(Boolean),
+      });
+      setPending({ token: r.token, url: r.pending.confirm_url, expires: new Date(r.pending.expires_at).getTime(), ip: r.pending.new_address });
+    } catch (e: any) {
+      toast("err", e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const confirmHere = async () => {
+    try {
+      await api.post("/network/confirm", { token: pending?.token });
+      toast("ok", "Rede confirmada");
+      setPending(null);
+      reload();
+    } catch (e: any) {
+      toast("err", e.message);
+    }
+  };
+
+  if (!data) return error ? <Alert kind="bad">{error}</Alert> : <Loading />;
+  const left = pending ? Math.max(0, Math.round((pending.expires - now) / 1000)) : 0;
+
+  return (
+    <>
+      {pending && (
+        <Alert kind={left > 0 ? "warn" : "bad"}>
+          {left > 0 ? (
+            <>
+              <b>Confirme a rede nova em {left} s.</b>{" "}
+              {pending.url ? (
+                <>
+                  Abra{" "}
+                  <a href={pending.url} target="_blank" rel="noreferrer">
+                    {pending.url.split("/confirmar-rede")[0]}
+                  </a>{" "}
+                  e clique em confirmar.
+                </>
+              ) : (
+                "Descubra o IP recebido por DHCP e abra /confirmar-rede?token=" + pending.token
+              )}{" "}
+              Se esta página ainda responde (o IP não mudou), pode confirmar aqui:{" "}
+              <button className="btn sm" onClick={confirmHere}>
+                Confirmar
+              </button>
+            </>
+          ) : (
+            "O prazo acabou: se não houve confirmação, a rede anterior foi restaurada."
+          )}
+        </Alert>
+      )}
+      {!data.can_apply && <Alert kind="warn">Este ambiente não tem o helper do sistema instalado: a rede só pode ser consultada.</Alert>}
+      <div className="grid two">
+        <div className="card">
+          <h2>Alterar a rede</h2>
+          <div className="form-grid">
+            <Field label="Interface">
+              <select value={f.iface} onChange={(e) => setF({ ...f, iface: e.target.value })}>
+                {data.interfaces.map((i) => (
+                  <option key={i.name}>{i.name}</option>
+                ))}
+              </select>
+            </Field>
+            <Field label="Modo">
+              <select value={f.mode} onChange={(e) => setF({ ...f, mode: e.target.value })}>
+                <option value="static">IP fixo</option>
+                <option value="dhcp">DHCP</option>
+              </select>
+            </Field>
+            {f.mode === "static" && (
+              <>
+                <Field label="Endereço IPv4 / máscara" hint="Formato CIDR, ex.: 10.0.0.50/24">
+                  <input value={f.address} onChange={(e) => setF({ ...f, address: e.target.value })} />
+                </Field>
+                <Field label="Gateway">
+                  <input value={f.gateway} onChange={(e) => setF({ ...f, gateway: e.target.value })} />
+                </Field>
+              </>
+            )}
+            <Field label="DNS" hint="Separados por vírgula (até 3). Vazio = não mexe no DNS.">
+              <input value={f.dns} onChange={(e) => setF({ ...f, dns: e.target.value })} placeholder="1.1.1.1, 8.8.8.8" />
+            </Field>
+          </div>
+          <button className="btn primary" onClick={apply} disabled={busy || !data.can_apply || !!(pending && left > 0)}>
+            {busy ? <Spinner size={14} /> : <Globe size={14} />} Aplicar com confirmação
+          </button>
+        </div>
+        <div className="card">
+          <h2>Situação atual</h2>
+          <p>
+            Hostname: <b>{data.hostname}</b>
+          </p>
+          {data.interfaces.map((i) => (
+            <p key={i.name}>
+              <span className={`dot ${i.up ? "ok" : "bad"}`} /> <b>{i.name}</b> <span className="hint">{data.modes[i.name] ?? ""}</span>
+              <br />
+              <span className="mono">{i.addresses.join(", ") || "sem IP"}</span>
+            </p>
+          ))}
+          <p>
+            Gateway: <span className="mono">{data.gateway || "—"}</span>
+            <br />
+            DNS: <span className="mono">{data.dns.join(", ") || "—"}</span>
+          </p>
+          {data.managed_by_quasar ? (
+            <span className="badge info">Rede gerenciada pelo Quasar Logs</span>
+          ) : (
+            <span className="badge muted">Rede gerenciada pelo Proxmox</span>
+          )}
+        </div>
+      </div>
+      {dialog}
+    </>
+  );
+}
+
+// ---------------- Sistema ----------------
+
+function SystemTab() {
+  const toast = useToast();
+  const { data, reload } = useLoad(() => api.get<any>("/system"));
+  const [aq, setAq] = useState("");
+  const [aqDeb, setAqDeb] = useState("");
+  const [ag, setAg] = useState("");
+  useEffect(() => {
+    const t = setTimeout(() => setAqDeb(aq), 350); // espera parar de digitar
+    return () => clearTimeout(t);
+  }, [aq]);
+  const audit = useLoad(() => api.get<any[]>(`/system/audit?${new URLSearchParams({ q: aqDeb, grupo: ag })}`), [aqDeb, ag]);
+
+  const restart = async () => {
+    try {
+      await api.post("/system/rsyslog/restart");
+      toast("ok", "rsyslog reiniciado");
+      reload();
+    } catch (e: any) {
+      toast("err", e.message);
+    }
+  };
+
+  if (!data) return <Loading />;
+  const ing: IngestStats = data.ingest;
+  const svc = (st: string) => (
+    <span className={`badge ${st === "active" ? "ok" : st === "indisponível" ? "muted" : "bad"}`}>{st === "active" ? "ativo" : st}</span>
+  );
+  return (
+    <>
+      <div className="grid two">
+        <div className="card">
+          <div className="row between">
+            <h2>Serviços</h2>
+            <button className="btn sm" onClick={reload}>
+              <RefreshCw size={13} />
+            </button>
+          </div>
+          <table className="tbl">
+            <tbody>
+              <tr>
+                <td>Quasar Logs</td>
+                <td>{svc(data.services.quasarlogs)}</td>
+                <td className="hint">
+                  v{data.version} {data.commit && `(${data.commit})`}
+                </td>
+              </tr>
+              <tr>
+                <td>rsyslog</td>
+                <td>{svc(data.services.rsyslog)}</td>
+                <td className="right">
+                  <button className="btn sm" onClick={restart} disabled={!data.helper_available}>
+                    Reiniciar
+                  </button>
+                </td>
+              </tr>
+              <tr>
+                <td>PostgreSQL</td>
+                <td>
+                  <span className="badge ok">conectado</span>
+                </td>
+                <td className="hint">{data.postgres}</td>
+              </tr>
+            </tbody>
+          </table>
+          {!data.rsyslog_in_sync && data.helper_available && <Alert kind="warn">O arquivo {data.rsyslog_conf} está diferente das configurações.</Alert>}
+          <p className="hint mt">
+            {data.hostname} · {data.os} · {data.go} · no ar desde {fmtDateTime(data.started_at)}
+          </p>
+        </div>
+        <div className="card">
+          <h2>Ingestão (desde que o serviço subiu)</h2>
+          <table className="tbl">
+            <tbody>
+              <tr>
+                <td>Recebidos do rsyslog</td>
+                <td className="right">{fmtNumber(ing.received)}</td>
+              </tr>
+              <tr>
+                <td>Gravados</td>
+                <td className="right">{fmtNumber(ing.stored)}</td>
+              </tr>
+              <tr>
+                <td>Descartados (fora da whitelist)</td>
+                <td className="right">{fmtNumber(ing.dropped_unknown)}</td>
+              </tr>
+              <tr>
+                <td>Mensagens inválidas</td>
+                <td className="right">{fmtNumber(ing.parse_errors)}</td>
+              </tr>
+              <tr>
+                <td>Fila interna / conexões</td>
+                <td className="right">
+                  {fmtNumber(ing.queue_len)} / {ing.connections}
+                </td>
+              </tr>
+              <tr>
+                <td>Taxa atual</td>
+                <td className="right">{ing.rate_per_sec.toFixed(1)} msg/s</td>
+              </tr>
+            </tbody>
+          </table>
+          {ing.last_flush_error && <Alert kind="bad">{ing.last_flush_error}</Alert>}
+        </div>
+      </div>
+      <div className="card">
+        <h2>Auditoria</h2>
+        <SearchBar
+          value={aq}
+          onChange={setAq}
+          placeholder="Pesquisar usuário, ação, IP ou detalhe..."
+          shown={audit.data?.length ?? 0}
+          total={audit.data?.length ?? 0}
+        >
+          <select value={ag} onChange={(e) => setAg(e.target.value)}>
+            <option value="">Todas as ações</option>
+            <option value="login">Logins (inclusive falhas)</option>
+            <option value="login.falhou">Só logins que falharam</option>
+            <option value="usuario">Usuários</option>
+            <option value="equipamento">Equipamentos</option>
+            <option value="config">Configurações</option>
+            <option value="integracao">Integração NetQuasar</option>
+            <option value="rede">Rede</option>
+            <option value="rsyslog">rsyslog</option>
+            <option value="manutencao">Manutenção</option>
+          </select>
+        </SearchBar>
+        <p className="hint" style={{ marginTop: -4 }}>
+          Mostra os 300 eventos mais recentes que atendem à pesquisa (a auditoria guarda 1 ano).
+        </p>
+        {audit.error && <Alert kind="bad">{audit.error}</Alert>}
+        {!audit.data ? (
+          <Loading />
+        ) : audit.data.length === 0 ? (
+          <NoResults
+            onClear={() => {
+              setAq("");
+              setAg("");
+            }}
+          />
+        ) : (
+          <div className="table-wrap" style={{ maxHeight: 420, overflow: "auto" }}>
+            <table className="tbl">
+              <thead>
+                <tr>
+                  <th>Quando</th>
+                  <th>Usuário</th>
+                  <th>Ação</th>
+                  <th>Detalhe</th>
+                  <th>IP</th>
+                </tr>
+              </thead>
+              <tbody>
+                {audit.data.map((a) => (
+                  <tr key={a.id}>
+                    <td className="nowrap">{fmtDateTime(a.at)}</td>
+                    <td>{a.username || "—"}</td>
+                    <td className="mono">{a.action}</td>
+                    <td
+                      className="mono hint"
+                      style={{ maxWidth: 420, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                      title={a.detail ? JSON.stringify(a.detail) : ""}
+                    >
+                      <Highlight
+                        text={a.detail && Object.keys(a.detail).length ? JSON.stringify(a.detail) : ""}
+                        terms={aqDeb.split(/\s+/).filter((x) => !x.startsWith("-"))}
+                      />
+                    </td>
+                    <td className="mono">{a.ip}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </>
+  );
+}

@@ -1,0 +1,127 @@
+#!/bin/bash
+# ql-helper — ações de root do Quasar Logs, chamadas pelo serviço via sudo.
+# Lista fechada de comandos; os arquivos só são aceitos da pasta de preparação.
+#
+#   rsyslog-apply ARQUIVO              instala a config do rsyslog (valida e desfaz se falhar)
+#   rsyslog-restart                    reinicia o rsyslog
+#   net-apply IFACE INTERFACES RESOLV SEGUNDOS   troca a rede e agenda o desfazer automático
+#   net-confirm                        cancela o desfazer automático
+#   net-rollback                       restaura a rede anterior (chamado pelo timer)
+set -euo pipefail
+
+STAGING="/var/lib/quasarlogs/staging"
+NETBAK="/var/lib/quasarlogs/net-backup"
+RSYSLOG_CONF="/etc/rsyslog.d/10-quasarlogs.conf"
+SELF="/opt/quasarlogs/bin/ql-helper"
+
+die() { echo "$*" >&2; exit 1; }
+
+staged() {
+  local f
+  f="$(readlink -f -- "$1")" || die "arquivo inválido"
+  [[ "$f" == "$STAGING"/* ]] || die "arquivo fora da pasta de preparação"
+  [[ -f "$f" ]] || die "arquivo não encontrado: $f"
+  echo "$f"
+}
+
+# grava o resolv.conf sem apagá-lo (pode ser montado pelo LXC/Docker); link simbólico é trocado por arquivo
+write_resolv() {
+  if [[ -L /etc/resolv.conf ]]; then rm -f /etc/resolv.conf; install -m 0644 "$1" /etc/resolv.conf; else cat "$1" > /etc/resolv.conf; fi
+}
+
+restart_iface() {
+  local iface="$1"
+  # roda separado do serviço para sobreviver à queda da conexão
+  systemd-run --quiet --collect --unit="quasarlogs-net-restart-$(date +%s%N)" \
+    /bin/bash -c "sleep 2; ifdown --force '$iface' >/dev/null 2>&1; ifup '$iface'" || true
+}
+
+cmd="${1:-}"; shift || true
+case "$cmd" in
+  rsyslog-apply)
+    src="$(staged "${1:-}")"
+    bak=""
+    if [[ -f "$RSYSLOG_CONF" ]]; then bak="$(mktemp)"; cp -a "$RSYSLOG_CONF" "$bak"; fi
+    install -m 0644 -o root -g root "$src" "$RSYSLOG_CONF"
+    if ! out="$(rsyslogd -N1 2>&1)"; then
+      if [[ -n "$bak" ]]; then cp -a "$bak" "$RSYSLOG_CONF"; else rm -f "$RSYSLOG_CONF"; fi
+      rm -f "$bak"
+      die "configuração recusada pelo rsyslog (a anterior foi mantida): $(echo "$out" | grep -i error | head -3)"
+    fi
+    rm -f "$bak"
+    systemctl restart rsyslog
+    sleep 1
+    systemctl is-active --quiet rsyslog || die "rsyslog não subiu depois de aplicar; veja: journalctl -u rsyslog"
+    echo "rsyslog reiniciado com a nova configuração"
+    ;;
+
+  rsyslog-restart)
+    systemctl restart rsyslog
+    echo "rsyslog reiniciado"
+    ;;
+
+  net-apply)
+    iface="${1:-}"; ifile="${2:-}"; rfile="${3:-}"; secs="${4:-120}"
+    [[ "$iface" =~ ^[a-zA-Z0-9_.-]{1,15}$ ]] || die "interface inválida"
+    [[ -e "/sys/class/net/$iface" ]] || die "interface $iface não existe"
+    [[ "$secs" =~ ^[0-9]+$ ]] && (( secs >= 30 && secs <= 600 )) || die "tempo inválido"
+    ifile="$(staged "$ifile")"
+    [[ "$rfile" == "-" ]] || rfile="$(staged "$rfile")"
+
+    # cancela um desfazer pendente (vale a última alteração)
+    systemctl stop quasarlogs-net-rollback.timer quasarlogs-net-rollback.service >/dev/null 2>&1 || true
+    systemctl reset-failed quasarlogs-net-rollback.timer quasarlogs-net-rollback.service >/dev/null 2>&1 || true
+
+    # 1) guarda a rede original (só na primeira alteração ainda não confirmada)
+    mkdir -p "$NETBAK"; chmod 700 "$NETBAK"
+    if [[ ! -f "$NETBAK/pending" ]]; then
+      cp -a /etc/network/interfaces "$NETBAK/interfaces"
+      cp -L /etc/resolv.conf "$NETBAK/resolv.conf" 2>/dev/null || true
+      if [[ -e /etc/network/.pve-ignore.interfaces ]]; then touch "$NETBAK/had-pve-ignore-if"; fi
+      if [[ -e /etc/.pve-ignore.resolv.conf ]]; then touch "$NETBAK/had-pve-ignore-resolv"; fi
+    fi
+    echo "$iface" > "$NETBAK/pending"
+
+    # 2) agenda o desfazer ANTES de mexer em qualquer coisa
+    systemd-run --quiet --unit=quasarlogs-net-rollback --on-active="${secs}s" --timer-property=AccuracySec=1s "$SELF" net-rollback \
+      || die "não consegui agendar o desfazer automático; nada foi alterado"
+
+    # 3) aplica; se qualquer passo falhar, desfaz na hora
+    trap '"$SELF" net-rollback >/dev/null 2>&1; systemctl stop quasarlogs-net-rollback.timer >/dev/null 2>&1' ERR
+    install -m 0644 -o root -g root "$ifile" /etc/network/interfaces
+    touch /etc/network/.pve-ignore.interfaces
+    if [[ "$rfile" != "-" ]]; then
+      write_resolv "$rfile"
+      touch /etc/.pve-ignore.resolv.conf
+    fi
+    trap - ERR
+
+    restart_iface "$iface"
+    echo "rede aplicada; confirme em ${secs}s ou ela volta sozinha"
+    ;;
+
+  net-confirm)
+    systemctl stop quasarlogs-net-rollback.timer quasarlogs-net-rollback.service >/dev/null 2>&1 || true
+    rm -rf "$NETBAK"
+    echo "rede confirmada"
+    ;;
+
+  net-rollback)
+    # melhor esforço: cada passo independe do anterior
+    set +e
+    [[ -f "$NETBAK/pending" ]] || { echo "nada para desfazer"; exit 0; }
+    iface="$(cat "$NETBAK/pending")"
+    cp -a "$NETBAK/interfaces" /etc/network/interfaces
+    [[ -f "$NETBAK/resolv.conf" ]] && write_resolv "$NETBAK/resolv.conf"
+    [[ -f "$NETBAK/had-pve-ignore-if" ]] || rm -f /etc/network/.pve-ignore.interfaces
+    [[ -f "$NETBAK/had-pve-ignore-resolv" ]] || rm -f /etc/.pve-ignore.resolv.conf
+    rm -rf "$NETBAK"
+    restart_iface "$iface"
+    logger -t quasarlogs "rede restaurada automaticamente (alteração não confirmada)"
+    echo "rede anterior restaurada"
+    ;;
+
+  *)
+    die "comando desconhecido: $cmd"
+    ;;
+esac

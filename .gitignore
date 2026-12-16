@@ -1,0 +1,8 @@
+node_modules/
+web/node_modules/
+internal/web/dist/*
+!internal/web/dist/.gitkeep
+release/
+.env
+*.exe
+/quasarlogs

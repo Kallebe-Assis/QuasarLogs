@@ -1,0 +1,21 @@
+[Unit]
+Description=Quasar Logs (coleta de logs Syslog)
+After=network-online.target postgresql.service rsyslog.service
+Wants=network-online.target postgresql.service
+
+[Service]
+Type=simple
+User=quasarlogs
+Group=quasarlogs
+EnvironmentFile=/etc/quasarlogs/quasarlogs.env
+ExecStart=/opt/quasarlogs/bin/quasarlogs
+WorkingDirectory=/var/lib/quasarlogs
+Restart=always
+RestartSec=3
+# permite escutar na porta 80 sem ser root
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+LimitNOFILE=65536
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

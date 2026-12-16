@@ -1,0 +1,343 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/netip"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+type LogEntry struct {
+	ID         int64      `json:"id"`
+	ReceivedAt time.Time  `json:"received_at"`
+	ReportedAt *time.Time `json:"reported_at"`
+	DeviceID   *int32     `json:"device_id"`
+	DeviceName string     `json:"device_name"`
+	SourceIP   string     `json:"source_ip"`
+	Hostname   string     `json:"hostname"`
+	Facility   int16      `json:"facility"`
+	Severity   int16      `json:"severity"`
+	Program    string     `json:"program"`
+	Message    string     `json:"message"`
+}
+
+// LogFilter são os filtros da tela de logs (e da exportação).
+type LogFilter struct {
+	From, To    time.Time
+	DeviceIDs   []int
+	IP          string // IP ou rede CIDR
+	MaxSeverity int    // 0..7; mostra a severidade escolhida e as mais graves
+	Program     string
+	Host        string
+	Text        string // termos: todos precisam aparecer; "frase exata"; -palavra exclui
+	Kind        string // tipo de equipamento (olt, mikrotik...)
+	Severities  []int  // severidades exatas (se informado, substitui MaxSeverity)
+	Cursor      string // "unixnano:id" (página seguinte, mais antiga)
+	After       string // "unixnano:id" (só os mais novos, para o modo ao vivo)
+	Limit       int
+}
+
+func parseCursor(c string) (time.Time, int64, error) {
+	a, b, ok := strings.Cut(c, ":")
+	if !ok {
+		return time.Time{}, 0, errors.New("cursor inválido")
+	}
+	ns, err1 := strconv.ParseInt(a, 10, 64)
+	id, err2 := strconv.ParseInt(b, 10, 64)
+	if err1 != nil || err2 != nil {
+		return time.Time{}, 0, errors.New("cursor inválido")
+	}
+	return time.Unix(0, ns).UTC(), id, nil
+}
+
+func MakeCursor(e LogEntry) string {
+	return fmt.Sprintf("%d:%d", e.ReceivedAt.UnixNano(), e.ID)
+}
+
+func likeEscape(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return "%" + r.Replace(s) + "%"
+}
+
+// where monta o WHERE com parâmetros posicionais.
+func (f *LogFilter) where() (string, []any, error) {
+	conds := []string{"l.received_at >= $1", "l.received_at < $2"}
+	args := []any{f.From, f.To}
+	add := func(cond string, v any) {
+		args = append(args, v)
+		conds = append(conds, strings.ReplaceAll(cond, "?", "$"+strconv.Itoa(len(args))))
+	}
+	if len(f.DeviceIDs) > 0 {
+		add("l.device_id = ANY(?)", f.DeviceIDs)
+	}
+	if ip := strings.TrimSpace(f.IP); ip != "" {
+		if p, err := netip.ParsePrefix(ip); err == nil {
+			add("l.source_ip <<= ?", p.Masked())
+		} else if a, err := netip.ParseAddr(ip); err == nil {
+			add("l.source_ip = ?", netip.PrefixFrom(a.Unmap(), a.Unmap().BitLen()))
+		} else {
+			return "", nil, errors.New("IP ou rede inválida")
+		}
+	}
+	if len(f.Severities) > 0 {
+		add("l.severity = ANY(?)", f.Severities)
+	} else if f.MaxSeverity >= 0 && f.MaxSeverity < 7 {
+		add("l.severity <= ?", f.MaxSeverity)
+	}
+	if k := strings.TrimSpace(f.Kind); k != "" {
+		add("l.device_id IN (SELECT id FROM devices WHERE kind = ?)", k)
+	}
+	if s := strings.TrimSpace(f.Program); s != "" {
+		add("l.program ILIKE ?", likeEscape(s))
+	}
+	if s := strings.TrimSpace(f.Host); s != "" {
+		add("l.hostname ILIKE ?", likeEscape(s))
+	}
+	inc, exc := SearchTerms(f.Text)
+	for _, t := range inc {
+		add("l.message ILIKE ?", likeEscape(t))
+	}
+	for _, t := range exc {
+		add("l.message NOT ILIKE ?", likeEscape(t))
+	}
+	return strings.Join(conds, " AND "), args, nil
+}
+
+const logSelect = `SELECT l.id, l.received_at, l.reported_at, l.device_id, COALESCE(d.name, ''), host(l.source_ip),
+	l.hostname, l.facility, l.severity, l.program, l.message
+	FROM logs l LEFT JOIN devices d ON d.id = l.device_id`
+
+func scanLogs(rows pgx.Rows) ([]LogEntry, error) {
+	defer rows.Close()
+	out := []LogEntry{}
+	for rows.Next() {
+		var e LogEntry
+		if err := rows.Scan(&e.ID, &e.ReceivedAt, &e.ReportedAt, &e.DeviceID, &e.DeviceName, &e.SourceIP,
+			&e.Hostname, &e.Facility, &e.Severity, &e.Program, &e.Message); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// QueryLogs devolve uma página, do mais novo para o mais antigo.
+func (s *Store) QueryLogs(ctx context.Context, f LogFilter) ([]LogEntry, error) {
+	where, args, err := f.where()
+	if err != nil {
+		return nil, err
+	}
+	order := "ORDER BY l.received_at DESC, l.id DESC"
+	if f.After != "" {
+		t, id, err := parseCursor(f.After)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, t, id)
+		where += fmt.Sprintf(" AND (l.received_at, l.id) > ($%d, $%d)", len(args)-1, len(args))
+		order = "ORDER BY l.received_at ASC, l.id ASC"
+	} else if f.Cursor != "" {
+		t, id, err := parseCursor(f.Cursor)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, t, id)
+		where += fmt.Sprintf(" AND (l.received_at, l.id) < ($%d, $%d)", len(args)-1, len(args))
+	}
+	if f.Limit <= 0 || f.Limit > 1000 {
+		f.Limit = 200
+	}
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	rows, err := s.Pool.Query(ctx, fmt.Sprintf("%s WHERE %s %s LIMIT %d", logSelect, where, order, f.Limit), args...)
+	if err != nil {
+		return nil, err
+	}
+	list, err := scanLogs(rows)
+	if err != nil {
+		return nil, err
+	}
+	if f.After != "" { // devolve sempre do mais novo para o mais antigo
+		for i, j := 0, len(list)-1; i < j; i, j = i+1, j-1 {
+			list[i], list[j] = list[j], list[i]
+		}
+	}
+	return list, nil
+}
+
+// StreamLogs percorre todos os logs do filtro (exportação), chamando fn para cada um.
+func (s *Store) StreamLogs(ctx context.Context, f LogFilter, max int, fn func(LogEntry) error) (int, error) {
+	where, args, err := f.where()
+	if err != nil {
+		return 0, err
+	}
+	rows, err := s.Pool.Query(ctx, fmt.Sprintf("%s WHERE %s ORDER BY l.received_at ASC, l.id ASC LIMIT %d", logSelect, where, max), args...)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	n := 0
+	for rows.Next() {
+		var e LogEntry
+		if err := rows.Scan(&e.ID, &e.ReceivedAt, &e.ReportedAt, &e.DeviceID, &e.DeviceName, &e.SourceIP,
+			&e.Hostname, &e.Facility, &e.Severity, &e.Program, &e.Message); err != nil {
+			return n, err
+		}
+		if err := fn(e); err != nil {
+			return n, err
+		}
+		n++
+	}
+	return n, rows.Err()
+}
+
+// ---------------- dashboard ----------------
+
+type HourPoint struct {
+	Hour  time.Time `json:"hour"`
+	Count int64     `json:"count"`
+	Bad   int64     `json:"bad"` // severidade 0..3 (erro ou pior)
+}
+
+type TopDevice struct {
+	ID    int    `json:"id"`
+	Name  string `json:"name"`
+	IP    string `json:"ip"`
+	Count int64  `json:"count"`
+	Bad   int64  `json:"bad"`
+}
+
+type Dashboard struct {
+	DevicesTotal   int         `json:"devices_total"`
+	DevicesEnabled int         `json:"devices_enabled"`
+	Active15m      int         `json:"active_15m"`
+	Silent         int         `json:"silent"`
+	Never          int         `json:"never"`
+	Unknown24h     int         `json:"unknown_24h"`
+	Logs24h        int64       `json:"logs_24h"`
+	BySeverity     [8]int64    `json:"by_severity"`
+	Hourly         []HourPoint `json:"hourly"`
+	Top            []TopDevice `json:"top"`
+}
+
+func (s *Store) Dashboard(ctx context.Context, silentHours int) (*Dashboard, error) {
+	d := &Dashboard{Hourly: []HourPoint{}, Top: []TopDevice{}}
+	if silentHours <= 0 {
+		silentHours = 24
+	}
+	err := s.Pool.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE enabled),
+		count(*) FILTER (WHERE enabled AND last_log_at > now() - interval '15 minutes'),
+		count(*) FILTER (WHERE enabled AND last_log_at IS NOT NULL AND last_log_at < now() - make_interval(hours => $1)),
+		count(*) FILTER (WHERE enabled AND last_log_at IS NULL)
+		FROM devices`, silentHours).Scan(&d.DevicesTotal, &d.DevicesEnabled, &d.Active15m, &d.Silent, &d.Never)
+	if err != nil {
+		return nil, err
+	}
+	s.Pool.QueryRow(ctx, `SELECT count(*) FROM unknown_sources WHERE last_seen > now() - interval '24 hours'`).Scan(&d.Unknown24h)
+
+	since := time.Now().UTC().Truncate(time.Hour).Add(-23 * time.Hour)
+	rows, err := s.Pool.Query(ctx, `SELECT severity, sum(count)::bigint FROM log_stats_hourly WHERE hour >= $1 GROUP BY severity`, since)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var sev int16
+		var n int64
+		if err := rows.Scan(&sev, &n); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if sev >= 0 && sev < 8 {
+			d.BySeverity[sev] = n
+			d.Logs24h += n
+		}
+	}
+	rows.Close()
+
+	byHour := map[time.Time]*HourPoint{}
+	for i := 0; i < 24; i++ {
+		h := since.Add(time.Duration(i) * time.Hour)
+		d.Hourly = append(d.Hourly, HourPoint{Hour: h})
+	}
+	for i := range d.Hourly {
+		byHour[d.Hourly[i].Hour] = &d.Hourly[i]
+	}
+	rows, err = s.Pool.Query(ctx, `SELECT hour, sum(count)::bigint, COALESCE(sum(count) FILTER (WHERE severity <= 3), 0)::bigint
+		FROM log_stats_hourly WHERE hour >= $1 GROUP BY hour`, since)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var h time.Time
+		var n, bad int64
+		if err := rows.Scan(&h, &n, &bad); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if p := byHour[h.UTC()]; p != nil {
+			p.Count, p.Bad = n, bad
+		}
+	}
+	rows.Close()
+
+	rows, err = s.Pool.Query(ctx, `SELECT d.id, d.name, host(d.ip), sum(s.count)::bigint, COALESCE(sum(s.count) FILTER (WHERE s.severity <= 3), 0)::bigint
+		FROM log_stats_hourly s JOIN devices d ON d.id = s.device_id
+		WHERE s.hour >= $1 GROUP BY d.id ORDER BY 4 DESC LIMIT 8`, since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var t TopDevice
+		if err := rows.Scan(&t.ID, &t.Name, &t.IP, &t.Count, &t.Bad); err != nil {
+			return nil, err
+		}
+		d.Top = append(d.Top, t)
+	}
+	return d, rows.Err()
+}
+
+// SearchTerms separa a pesquisa em termos: palavras soltas e "frases entre aspas" precisam
+// aparecer (em qualquer ordem); termos com - na frente não podem aparecer.
+func SearchTerms(q string) (include, exclude []string) {
+	q = strings.TrimSpace(q)
+	for q != "" {
+		neg := false
+		if strings.HasPrefix(q, "-") && len(q) > 1 && q[1] != ' ' {
+			neg = true
+			q = q[1:]
+		}
+		var term string
+		if strings.HasPrefix(q, `"`) {
+			end := strings.Index(q[1:], `"`)
+			if end < 0 {
+				term, q = q[1:], ""
+			} else {
+				term, q = q[1:end+1], q[end+2:]
+			}
+		} else {
+			i := strings.IndexAny(q, " \t")
+			if i < 0 {
+				term, q = q, ""
+			} else {
+				term, q = q[:i], q[i+1:]
+			}
+		}
+		q = strings.TrimSpace(q)
+		term = strings.TrimSpace(term)
+		if term == "" || len(include)+len(exclude) >= 10 {
+			continue
+		}
+		if neg {
+			exclude = append(exclude, term)
+		} else {
+			include = append(include, term)
+		}
+	}
+	return
+}

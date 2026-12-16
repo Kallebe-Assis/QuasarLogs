@@ -1,0 +1,2 @@
+# Quasar Logs: o serviço só pode chamar o helper (lista fechada de comandos).
+quasarlogs ALL=(root) NOPASSWD: /opt/quasarlogs/bin/ql-helper

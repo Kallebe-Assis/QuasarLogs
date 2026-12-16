@@ -1,0 +1,149 @@
+// Quasar Logs: coleta de logs Syslog de equipamentos de rede para provedores.
+//
+//	quasarlogs                       sobe o serviço (API + interface + ingestão)
+//	quasarlogs version               mostra a versão
+//	quasarlogs rsyslog-config        imprime a configuração do rsyslog com as portas padrão
+//	quasarlogs reset-password USER   gera uma senha nova para o usuário (recuperação de acesso)
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/Kallebe-Assis/QuasarLogs/internal/api"
+	"github.com/Kallebe-Assis/QuasarLogs/internal/buildinfo"
+	"github.com/Kallebe-Assis/QuasarLogs/internal/config"
+	"github.com/Kallebe-Assis/QuasarLogs/internal/db"
+	"github.com/Kallebe-Assis/QuasarLogs/internal/ingest"
+	"github.com/Kallebe-Assis/QuasarLogs/internal/maint"
+	"github.com/Kallebe-Assis/QuasarLogs/internal/settings"
+	"github.com/Kallebe-Assis/QuasarLogs/internal/store"
+	"github.com/Kallebe-Assis/QuasarLogs/internal/system"
+	"github.com/Kallebe-Assis/QuasarLogs/internal/web"
+)
+
+func main() {
+	log.SetFlags(log.LstdFlags)
+	cfg := config.Load()
+	sys := &system.System{Helper: cfg.Helper, DataDir: cfg.DataDir, RsyslogConf: cfg.RsyslogConf, IngestAddr: cfg.IngestAddr, DiskPath: cfg.DiskPath}
+
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "version", "--version", "-v":
+			fmt.Printf("Quasar Logs %s %s %s\n", buildinfo.Version, buildinfo.Commit, buildinfo.BuildDate)
+			return
+		case "rsyslog-config":
+			fmt.Print(sys.RsyslogConfig(settings.Defaults().Syslog))
+			return
+		case "reset-password":
+			if len(os.Args) < 3 {
+				log.Fatal("uso: quasarlogs reset-password USUARIO")
+			}
+			resetPassword(cfg, os.Args[2])
+			return
+		default:
+			log.Fatalf("comando desconhecido: %s", os.Args[1])
+		}
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	log.Printf("Quasar Logs %s iniciando", buildinfo.Version)
+	pool, err := db.Connect(ctx, cfg.DatabaseURL)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer pool.Close()
+	if err := db.Migrate(ctx, pool); err != nil {
+		log.Fatalf("migrações: %v", err)
+	}
+
+	st := &store.Store{Pool: pool}
+	sm := settings.NewManager(pool)
+	if err := sm.Load(ctx); err != nil {
+		log.Fatalf("configurações: %v", err)
+	}
+
+	ing := ingest.New(pool, cfg.IngestAddr, cfg.DataDir)
+	ing.SetWhitelistEnabled(sm.Get().Syslog.WhitelistEnabled)
+
+	auditFn := func(c context.Context, action string, detail map[string]any) {
+		st.Audit(c, nil, "sistema", action, detail, "")
+	}
+	mw := maint.New(pool, sm, cfg.DiskPath, auditFn)
+	mw.RunOnce(ctx) // cria as partições antes de começar a gravar
+
+	// mantém o rsyslog alinhado com as configurações (também leva ajustes de versões novas)
+	if sys.HelperAvailable() && !sys.RsyslogInSync(sm.Get().Syslog) {
+		if out, err := sys.ApplyRsyslog(ctx, sm.Get().Syslog); err != nil {
+			log.Printf("rsyslog: não consegui aplicar a configuração: %v", err)
+		} else {
+			log.Printf("rsyslog: configuração aplicada %s", out)
+		}
+	}
+
+	ingestDone := make(chan struct{})
+	go func() {
+		if err := ing.Run(ctx); err != nil {
+			log.Printf("ingest parou: %v", err)
+			stop()
+		}
+		close(ingestDone)
+	}()
+	go mw.Run(ctx)
+
+	srv := &api.Server{Cfg: cfg, Pool: pool, Store: st, Settings: sm, Ingest: ing, Maint: mw, Sys: sys, Web: web.FS()}
+	httpSrv := &http.Server{Addr: cfg.HTTPAddr, Handler: srv.Router(), ReadHeaderTimeout: 15 * time.Second}
+	go func() {
+		log.Printf("interface web em %s", cfg.HTTPAddr)
+		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("http: %v", err)
+			stop()
+		}
+	}()
+
+	<-ctx.Done()
+	log.Printf("encerrando...")
+	shut, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	httpSrv.Shutdown(shut)
+	select {
+	case <-ingestDone:
+	case <-time.After(20 * time.Second):
+		log.Printf("ingest não terminou a tempo")
+	}
+}
+
+func resetPassword(cfg config.Config, username string) {
+	ctx := context.Background()
+	pool, err := db.Connect(ctx, cfg.DatabaseURL)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer pool.Close()
+	st := &store.Store{Pool: pool}
+	u, err := st.UserByUsername(ctx, username)
+	if err != nil {
+		log.Fatalf("usuário %q não encontrado", username)
+	}
+	b := make([]byte, 6)
+	rand.Read(b)
+	pw := hex.EncodeToString(b)
+	if err := st.SetPassword(ctx, u.ID, pw); err != nil {
+		log.Fatal(err)
+	}
+	pool.Exec(ctx, `UPDATE users SET active=true WHERE id=$1`, u.ID)
+	st.DeleteUserSessions(ctx, u.ID, "")
+	st.Audit(ctx, nil, "linha-de-comando", "usuario.redefiniu_senha", map[string]any{"usuario": u.Username}, "")
+	fmt.Printf("Nova senha de %s: %s\n", u.Username, pw)
+}
