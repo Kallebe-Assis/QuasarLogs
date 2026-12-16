@@ -1,0 +1,70 @@
+# Pacote de instalação do Quasar Logs (o mesmo que scripts/build-release.sh gera na sua máquina).
+#
+# Mesmo padrão da imagem do NetQuasar: a cada push na main o GitHub compila o pacote e anexa a uma Release
+# "build-<commit>"; a Central NQ (tela Projetos) transforma cada commit numa versão e, ao instalar/atualizar,
+# baixa o pacote daquele commit com o token e envia ao servidor pelo SSH. Ninguém precisa criar Release à mão.
+#
+#   push na main      → Release build-<commit> (pré-lançamento) com quasarlogs-<versão>-linux-amd64.tar.gz
+#   tag de versão v*  → Release com o nome da tag (para quem preferir versões por tag)
+#   manual            → Actions → "Pacote" → Run workflow
+#
+# Guarda só as 10 builds mais recentes (as mais antigas são apagadas).
+name: Pacote
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pacote-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  pacote:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Gerar o pacote
+        run: bash scripts/build-release.sh
+
+      - name: Publicar na Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          PKG="$(ls release/*.tar.gz | head -1)"
+          [ -s "$PKG" ] || { echo "pacote não gerado"; exit 1; }
+          SHORT="${GITHUB_SHA::7}"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            TAG="$GITHUB_REF_NAME"; TITLE="Quasar Logs $TAG"; EXTRA="--latest"
+          else
+            TAG="build-$SHORT"; TITLE="Build $SHORT"; EXTRA="--prerelease"
+          fi
+          git log -1 --pretty=%B > notas.txt
+          gh release delete "$TAG" --yes --cleanup-tag >/dev/null 2>&1 || true
+          gh release create "$TAG" "$PKG" --target "$GITHUB_SHA" --title "$TITLE" --notes-file notas.txt $EXTRA
+          echo "Publicado: $TAG ($(basename "$PKG"))"
+
+      - name: Apagar builds antigas (fica com as 10 últimas)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release list --limit 200 --json tagName,createdAt \
+            --jq '[.[] | select(.tagName | startswith("build-"))] | sort_by(.createdAt) | reverse | .[10:] | .[].tagName' |
+          while read -r t; do gh release delete "$t" --yes --cleanup-tag || true; done

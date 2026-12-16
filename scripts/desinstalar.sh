@@ -32,6 +32,12 @@ fi
 [[ -d "$ETC" ]] && info "configuração: $ETC"
 [[ -f "$RSYSLOG_CONF" ]] && info "rsyslog: $RSYSLOG_CONF"
 
+# Sem terminal (Central NQ, cron): não dá para perguntar — remoção simples (mantém banco, logs e configurações).
+if [[ -z "$MODO" && ! -t 0 ]]; then
+  MODO=--simples
+  info "sem terminal para perguntar: remoção simples (para apagar tudo, rode com --completa)"
+fi
+if [[ "$MODO" == uninstall ]]; then MODO=--simples; fi # Centrais antigas passavam a ação como argumento
 if [[ -z "$MODO" ]]; then
   echo
   echo "Como deseja remover o Quasar Logs?"

@@ -5,6 +5,8 @@
 #   bash instalar.sh                # interface na porta 7070
 #   bash instalar.sh --porta 8080   # interface em outra porta
 #
+# Pela Central NQ: roda sem perguntas; a porta vem de NQ_PORT (cadastro do servidor) quando não há --porta.
+#
 # Pode rodar de novo sem perder nada: mantém senha do banco, dados e configurações.
 # Cada etapa é conferida; o registro completo fica em /var/log/quasarlogs/instalar-*.log.
 set -uo pipefail
@@ -16,10 +18,13 @@ PORTA=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --porta) PORTA="${2:-}"; shift 2 ;;
-    -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
+    install|instalar) shift ;; # Centrais antigas passavam a ação como argumento
     *) echo "opção desconhecida: $1"; exit 1 ;;
   esac
 done
+# porta do cadastro do servidor na Central (NQ_PORT; 0/vazio = não informada)
+[[ -z "$PORTA" && "${NQ_PORT:-0}" =~ ^[1-9][0-9]*$ ]] && PORTA="$NQ_PORT"
 # reinstalação mantém a porta já configurada
 [[ -z "$PORTA" && -f "$ENVF" ]] && PORTA="$(http_port)"
 PORTA="${PORTA:-7070}"
@@ -36,7 +41,7 @@ precheck_sistema
 titulo "Conferindo o pacote"
 for f in bin/quasarlogs deploy/helper/ql-helper deploy/sudoers/quasarlogs deploy/systemd/quasarlogs.service \
          deploy/postgres/quasarlogs.conf atualizar.sh desinstalar.sh verificar.sh lib.sh VERSION; do
-  [[ -s "$PKG/$f" ]] || abortar "pacote incompleto: falta $f"
+  [[ -s "$PKG/$f" ]] || abortar "pacote incompleto: falta $f (rode o instalar.sh de dentro do pacote gerado por scripts/build-release.sh — no GitHub, o workflow «Pacote» o anexa à Release build-<commit>)"
 done
 ok "pacote completo"
 chmod 0755 "$PKG/bin/quasarlogs" "$PKG/deploy/helper/ql-helper" 2>/dev/null  # o pacote pode ter sido gerado/extraído sem o bit de execução

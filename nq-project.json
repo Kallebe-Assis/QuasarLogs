@@ -1,0 +1,12 @@
+{
+  "name": "QuasarLogs",
+  "description": "Coleta de syslog para provedores",
+  "package": "release",
+  "asset": "*linux-amd64.tar.gz",
+  "version_source": "commits",
+  "install": "instalar.sh",
+  "update": "atualizar.sh",
+  "uninstall": "desinstalar.sh",
+  "install_dir": "/opt/quasarlogs",
+  "port": 7070
+}

@@ -41,6 +41,16 @@ bash instalar.sh               # interface na porta 7070  (ou: bash instalar.sh 
 4. Aponte o syslog dos equipamentos para o IP do contêiner, porta 514 (exemplos em *Equipamentos > Como
    configurar o equipamento*), e autorize-os em *Equipamentos* (ou deixe o NetQuasar sincronizar).
 
+### Pela Central NQ (tela Projetos)
+
+O mesmo padrão do NetQuasar: a cada push na `main`, o GitHub Actions (`.github/workflows/pacote.yml`) gera o
+pacote e o anexa à Release `build-<commit>`. Na Central, cada commit vira uma versão; Instalar/Atualizar baixa o
+pacote daquele commit (com o token, que fica na Central) e roda `instalar.sh` / `atualizar.sh` de dentro dele.
+O `nq-project.json` diz isso à Central (botão **Identificar** no cadastro do projeto): pacote da Release,
+arquivo `*linux-amd64.tar.gz`, scripts `instalar.sh`, `atualizar.sh`, `desinstalar.sh`, pasta `/opt/quasarlogs`,
+porta 7070. Sem terminal os scripts não perguntam nada: a porta vem do cadastro do servidor (`NQ_PORT`) e o
+`desinstalar.sh` faz a remoção simples (mantém banco, logs e configurações).
+
 ## O que se configura pela interface
 
 | Tela | O que muda |
