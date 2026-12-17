@@ -19,6 +19,7 @@ type Config struct {
 	DiskPath    string // QL_DISK_PATH: caminho usado para medir o disco (padrão /)
 	TrustProxy  bool   // QL_TRUST_PROXY: aceita X-Forwarded-For / X-Forwarded-Proto
 	Dev         bool   // QL_DEV: modo desenvolvimento (Windows, sem helper)
+	UpdateRepo  string // QL_UPDATE_REPO: repositório do GitHub de onde vêm as atualizações (padrão Kallebe-Assis/QuasarLogs)
 }
 
 // Load lê as variáveis de ambiente. Se existir um arquivo .env no diretório atual
@@ -36,6 +37,7 @@ func Load() Config {
 		DiskPath:    env("QL_DISK_PATH", "/"),
 		TrustProxy:  envBool("QL_TRUST_PROXY", false),
 		Dev:         envBool("QL_DEV", false),
+		UpdateRepo:  env("QL_UPDATE_REPO", ""),
 	}
 	return c
 }

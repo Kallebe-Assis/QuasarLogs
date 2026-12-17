@@ -82,6 +82,14 @@ func parseFilter(r *http.Request) (store.LogFilter, error) {
 	}
 	f.IP, f.Program, f.Host, f.Text = q.Get("ip"), q.Get("program"), q.Get("host"), q.Get("q")
 	f.Cursor, f.After = q.Get("cursor"), q.Get("after")
+	if v := q.Get("offset"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 || n > store.MaxOffset {
+			return f, fmt.Errorf("posição inválida")
+		}
+		f.Offset = n
+	}
+	f.FromEnd = q.Get("from_end") == "1"
 	return f, nil
 }
 
@@ -102,10 +110,19 @@ func (s *Server) logs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	next := ""
-	if f.After == "" && len(list) == f.Limit && f.Limit > 0 {
+	if f.After == "" && !f.FromEnd && len(list) == f.Limit && f.Limit > 0 {
 		next = store.MakeCursor(list[len(list)-1])
 	}
-	writeJSON(w, 200, map[string]any{"items": list, "next_cursor": next, "took_ms": time.Since(start).Milliseconds()})
+	out := map[string]any{"items": list, "next_cursor": next}
+	// count=1: total do filtro (até store.CountCap; acima disso total_capped=true)
+	if r.URL.Query().Get("count") == "1" {
+		n, capped, err := s.Store.CountLogs(r.Context(), f)
+		if err == nil {
+			out["total"], out["total_capped"] = n, capped
+		}
+	}
+	out["took_ms"] = time.Since(start).Milliseconds()
+	writeJSON(w, 200, out)
 }
 
 const exportMax = 2_000_000

@@ -1,6 +1,6 @@
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { ChevronLeft, ChevronRight, ChevronsLeft, Copy, Download, Filter, HelpCircle, Pause, Play, Search, SlidersHorizontal, X } from "lucide-react";
+import { ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Copy, Download, Filter, HelpCircle, Pause, Play, RefreshCw, Search, SlidersHorizontal, X } from "lucide-react";
 import { api, Device, fmtDateTime, fmtNumber, isoToZonedInput, KINDS, LogEntry, SEVERITIES, zonedInputToISO } from "../api";
 import { Alert, Field, Highlight, LoadBar, Loading, SevBadge, Spinner, useLoad, useToast } from "../components/ui";
 
@@ -56,7 +56,9 @@ function buildQuery(f: Filters, extra: Record<string, string> = {}): string {
     if (f.to) p.set("to", zonedInputToISO(f.to));
   } else {
     const ms = PERIODS.find((x) => x.v === f.period)?.ms ?? 3600e3;
-    p.set("from", new Date(Date.now() - ms).toISOString());
+    // com o fim fixado (paginação), o início anda junto: a janela fica a mesma entre as páginas
+    const end = extra.to ? Date.parse(extra.to) : Date.now();
+    p.set("from", new Date(end - ms).toISOString());
   }
   if (f.device) p.set("device", f.device);
   if (f.kind) p.set("kind", f.kind);
@@ -90,6 +92,37 @@ function subMs(iso: string): number {
   if (!m) return 0;
   const frac = (m[1] + "000000000").slice(0, 9);
   return Number(frac.slice(3));
+}
+
+// posição na lista: página idx contada do início (mais novos) ou do fim (mais antigos)
+type Pos = { fromEnd: boolean; idx: number };
+const MAX_OFFSET = 200_000; // mesmo teto do servidor (store.MaxOffset)
+
+// quantas páginas existem (null = total desconhecido ou acima do teto)
+function pageCount(total: number | null, capped: boolean, size: number): number | null {
+  if (total === null || capped) return null;
+  return Math.max(1, Math.ceil(total / size));
+}
+
+// pageRequest traduz a posição em limit/offset. Com o total exato, a posição fica sempre "do início"
+// e páginas da segunda metade são buscadas a partir do fim (rápido mesmo na última página).
+function pageRequest(p: Pos, size: number, total: number | null, capped: boolean): { pos: Pos; params: Record<string, string> } {
+  const pages = pageCount(total, capped, size);
+  if (pages !== null && total !== null) {
+    let idx = p.fromEnd ? pages - 1 - p.idx : p.idx;
+    idx = Math.min(Math.max(0, idx), pages - 1);
+    const start = idx * size;
+    if (start > total / 2) {
+      const endOff = Math.max(0, total - (idx + 1) * size);
+      const lim = Math.max(1, total - start - endOff);
+      return { pos: { fromEnd: false, idx }, params: { limit: String(lim), offset: String(endOff), from_end: "1" } };
+    }
+    return { pos: { fromEnd: false, idx }, params: { limit: String(size), offset: String(start) } };
+  }
+  const idx = Math.min(Math.max(0, p.idx), Math.floor(MAX_OFFSET / size));
+  const params: Record<string, string> = { limit: String(size), offset: String(idx * size) };
+  if (p.fromEnd) params.from_end = "1";
+  return { pos: { fromEnd: p.fromEnd, idx }, params };
 }
 
 function sevLabel(v: string): string {
@@ -126,10 +159,14 @@ export default function Logs() {
   });
   const pageSizeRef = useRef(pageSize);
   pageSizeRef.current = pageSize;
-  // cursors[i] = cursor da página i ("" = primeira); next = cursor da página seguinte ("" = acabou)
-  const [cursors, setCursors] = useState<string[]>([""]);
-  const [page, setPage] = useState(0);
-  const [next, setNext] = useState("");
+  // posição: página idx contada do início (mais novos) ou, com fromEnd, do fim (mais antigos; usado quando o total passa do teto)
+  const [pos, setPos] = useState<Pos>({ fromEnd: false, idx: 0 });
+  const [total, setTotal] = useState<number | null>(null);
+  const [capped, setCapped] = useState(false);
+  const totalRef = useRef<{ total: number | null; capped: boolean }>({ total: null, capped: false });
+  totalRef.current = { total, capped };
+  // fim do período fixado na busca: trocar de página não "anda" a janela de tempo
+  const snapTo = useRef("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const [took, setTook] = useState<number | null>(null);
@@ -153,8 +190,8 @@ export default function Logs() {
     search(nf);
   };
 
-  // load busca uma página. pg = índice da página, cur = cursor dela.
-  const load = async (flt: Filters, pg: number, cur: string, size = pageSizeRef.current) => {
+  // load busca uma página. recount = conta o total de novo (nova busca ou atualizar).
+  const load = async (flt: Filters, p: Pos, recount: boolean, size = pageSizeRef.current) => {
     if (flt.period === "custom" && flt.from && flt.to && flt.from >= flt.to) {
       setErr("O início do período precisa ser antes do fim.");
       return;
@@ -164,21 +201,31 @@ export default function Logs() {
     setErr("");
     setOpen(null);
     try {
-      const extra: Record<string, string> = { limit: String(size) };
-      if (cur) extra.cursor = cur;
-      const r = await api.get<{ items: LogEntry[]; next_cursor: string; took_ms: number }>("/logs?" + buildQuery(flt, extra));
+      if (recount && flt.period !== "custom") snapTo.current = new Date().toISOString();
+      const extra: Record<string, string> = {};
+      if (flt.period !== "custom" && snapTo.current) extra.to = snapTo.current;
+      let t = totalRef.current;
+      const firstPage = !p.fromEnd && p.idx === 0;
+      if (recount && !firstPage) {
+        // para outra página, conta antes para saber de que ponta buscar
+        const c = await api.get<{ total?: number; total_capped?: boolean }>("/logs?" + buildQuery(flt, { ...extra, limit: "1", count: "1" }));
+        if (id !== reqId.current) return;
+        t = { total: c.total ?? null, capped: !!c.total_capped };
+      }
+      const req = pageRequest(p, size, t.total, t.capped);
+      if (recount && firstPage) req.params.count = "1"; // 1ª página: a contagem vem junto
+      const r = await api.get<{ items: LogEntry[]; took_ms: number; total?: number; total_capped?: boolean }>(
+        "/logs?" + buildQuery(flt, { ...extra, ...req.params }),
+      );
       if (id !== reqId.current) return; // chegou uma busca mais nova
+      if (recount && firstPage) t = { total: r.total ?? null, capped: !!r.total_capped };
       setApplied(flt);
       setParams(toParams(flt), { replace: true });
       setItems(r.items);
-      setNext(r.next_cursor);
       setTook(r.took_ms);
-      setPage(pg);
-      setCursors((c) => {
-        const out = pg === 0 ? [""] : c.slice(0, pg + 1);
-        out[pg] = cur;
-        return out;
-      });
+      setPos(req.pos);
+      setTotal(t.total);
+      setCapped(t.capped);
     } catch (e: any) {
       if (id === reqId.current) setErr(e.message);
     } finally {
@@ -186,15 +233,13 @@ export default function Logs() {
     }
   };
 
-  const search = (flt = f) => load(flt, 0, "");
-  const goPage = (pg: number) => {
-    if (pg === page + 1 && next) load(applied, pg, next);
-    else if (pg >= 0 && pg < cursors.length) load(applied, pg, cursors[pg]);
-  };
+  const search = (flt = f) => load(flt, { fromEnd: false, idx: 0 }, true);
+  const goTo = (p: Pos) => load(applied, p, false);
+  const refresh = () => load(applied, pos, true);
   const changeSize = (n: number) => {
     localStorage.setItem("ql-logs-page-size", String(n));
     setPageSize(n);
-    load(applied, 0, "", n);
+    load(applied, { fromEnd: false, idx: 0 }, false, n);
   };
 
   useEffect(() => {
@@ -219,7 +264,7 @@ export default function Logs() {
   // A próxima consulta só é agendada quando a anterior termina (nunca duas ao mesmo tempo).
   useEffect(() => {
     if (!live) return;
-    if (page !== 0) load(appliedRef.current, 0, "");
+    load(appliedRef.current, { fromEnd: false, idx: 0 }, true);
     let stop = false;
     let timer: number | undefined;
     const tick = async () => {
@@ -233,12 +278,9 @@ export default function Logs() {
         if (!stop && r.items.length) {
           setItems((l) => {
             const seen = new Set(l.map((x) => x.id));
-            const novos = r.items.filter((x) => !seen.has(x.id)).reverse(); // vieram do mais antigo para o mais novo
-            const all = [...novos, ...l];
-            if (all.length > pageSizeRef.current) {
-              setNext(cursorOf(all[pageSizeRef.current - 1]));
-            }
-            return all.slice(0, pageSizeRef.current);
+            const novos = r.items.filter((x) => !seen.has(x.id)); // o servidor já devolve do mais novo para o mais antigo
+            if (novos.length) setTotal((t) => (t === null ? t : t + novos.length));
+            return [...novos, ...l].slice(0, pageSizeRef.current);
           });
         }
       } catch {
@@ -305,19 +347,38 @@ export default function Logs() {
   };
 
   const adv = advancedCount(f);
-  const first = page * pageSize + 1;
+  // navegação: "anterior" = mais novos, "próxima" = mais antigos
+  const pages = pageCount(total, capped, pageSize);
+  let atStart: boolean, atEnd: boolean, prevPos: Pos, nextPos: Pos, pageLabel: string;
+  if (pages !== null) {
+    atStart = pos.idx <= 0;
+    atEnd = pos.idx >= pages - 1;
+    prevPos = { fromEnd: false, idx: pos.idx - 1 };
+    nextPos = { fromEnd: false, idx: pos.idx + 1 };
+    pageLabel = `Página ${fmtNumber(pos.idx + 1)} de ${fmtNumber(pages)}`;
+  } else if (!pos.fromEnd) {
+    atStart = pos.idx <= 0;
+    atEnd = items.length < pageSize || (pos.idx + 1) * pageSize >= MAX_OFFSET;
+    prevPos = { fromEnd: false, idx: pos.idx - 1 };
+    nextPos = { fromEnd: false, idx: pos.idx + 1 };
+    pageLabel = `Página ${fmtNumber(pos.idx + 1)}`;
+  } else {
+    atStart = false;
+    atEnd = pos.idx <= 0;
+    prevPos = { fromEnd: true, idx: pos.idx + 1 };
+    nextPos = { fromEnd: true, idx: pos.idx - 1 };
+    pageLabel = pos.idx === 0 ? "Última página" : `${fmtNumber(pos.idx)} antes da última`;
+  }
+  const lock = busy || live;
+  const totalLabel = total === null ? "?" : fmtNumber(total) + (capped ? "+" : "");
   const pager = (
     <div className="pager">
       <span className="hint">
-        {items.length > 0 ? (
-          <>
-            {fmtNumber(first)}–{fmtNumber(first + items.length - 1)}
-            {next ? " · há mais antigos" : ""}
-          </>
-        ) : (
-          "—"
-        )}
-        {took !== null && ` · consulta em ${took} ms`}
+        <b className="pager-count" title="Logs nesta página / total encontrado com os filtros">
+          {fmtNumber(items.length)} / {totalLabel}
+        </b>
+        {capped && " · mais de 200 mil: refine a busca para ver o total exato"}
+        {took !== null && ` · ${took} ms`}
       </span>
       <div className="pager-ctrl">
         <label className="hint">
@@ -330,16 +391,24 @@ export default function Logs() {
             ))}
           </select>
         </label>
-        <button className="btn sm ghost" onClick={() => goPage(0)} disabled={busy || live || page === 0} title="Primeira página (mais novos)">
-          <ChevronsLeft size={15} />
-        </button>
-        <button className="btn sm" onClick={() => goPage(page - 1)} disabled={busy || live || page === 0}>
-          <ChevronLeft size={15} /> Mais novos
-        </button>
-        <span className="pager-page">Página {page + 1}</span>
-        <button className="btn sm" onClick={() => goPage(page + 1)} disabled={busy || live || !next}>
-          Mais antigos <ChevronRight size={15} />
-        </button>
+        <span className="pager-page">{pageLabel}</span>
+        <div className="pager-nav">
+          <button className="icon-btn" onClick={() => goTo({ fromEnd: false, idx: 0 })} disabled={lock || atStart} title="Início (mais novos)">
+            <ChevronsLeft size={16} />
+          </button>
+          <button className="icon-btn" onClick={() => goTo(prevPos)} disabled={lock || atStart} title="Página anterior (mais novos)">
+            <ChevronLeft size={16} />
+          </button>
+          <button className="icon-btn subtle" onClick={refresh} disabled={lock} title="Atualizar (busca de novo e recalcula o total)">
+            <RefreshCw size={13} className={busy ? "spin" : ""} />
+          </button>
+          <button className="icon-btn" onClick={() => goTo(nextPos)} disabled={lock || atEnd} title="Próxima página (mais antigos)">
+            <ChevronRight size={16} />
+          </button>
+          <button className="icon-btn" onClick={() => goTo({ fromEnd: true, idx: 0 })} disabled={lock || atEnd} title="Final (mais antigos)">
+            <ChevronsRight size={16} />
+          </button>
+        </div>
       </div>
     </div>
   );

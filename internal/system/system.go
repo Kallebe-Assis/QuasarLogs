@@ -144,3 +144,9 @@ func (s *System) ApplyRsyslog(ctx context.Context, cfg settings.Syslog) (string,
 func (s *System) RestartRsyslog(ctx context.Context) (string, error) {
 	return s.runHelper(ctx, "rsyslog-restart")
 }
+
+// StartUpdate pede ao helper para rodar o atualizar.sh com o pacote desse endereço (Release do GitHub).
+func (s *System) StartUpdate(ctx context.Context, url, label string) error {
+	_, err := s.runHelper(ctx, "update-start", url, label)
+	return err
+}

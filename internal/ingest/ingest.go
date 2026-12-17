@@ -157,6 +157,20 @@ func (in *Ingester) ReloadWhitelist(ctx context.Context) error {
 		return err
 	}
 	in.whitelist.Store(&m)
+
+	// o que já está autorizado sai da contagem de desconhecidos em memória
+	in.mu.Lock()
+	for ip := range in.unknown {
+		if _, ok := m[ip]; ok {
+			delete(in.unknown, ip)
+		}
+	}
+	in.mu.Unlock()
+	// e da tabela: limpa sobras de quem foi cadastrado (inclusive desativado) enquanto ainda chegavam logs
+	if _, err := in.pool.Exec(ctx, `DELETE FROM unknown_sources u WHERE EXISTS (SELECT 1 FROM devices d WHERE d.ip = u.ip)
+		OR EXISTS (SELECT 1 FROM device_ips x WHERE x.ip = u.ip)`); err != nil {
+		log.Printf("ingest: limpeza de desconhecidos: %v", err)
+	}
 	return nil
 }
 
@@ -450,7 +464,10 @@ func (in *Ingester) flushAux(ctx context.Context) {
 		b.Queue(`UPDATE devices SET last_log_at = GREATEST(COALESCE(last_log_at, $2), $2), last_hostname = $3 WHERE id = $1`, id, s.at, s.host)
 	}
 	for ip, u := range unknown {
-		b.Queue(`INSERT INTO unknown_sources(ip, first_seen, last_seen, hits, last_hostname, last_message) VALUES($1,$2,$3,$4,$5,$6)
+		// IP que virou equipamento cadastrado (aprovado agora há pouco, ou desativado) não volta para os desconhecidos
+		b.Queue(`INSERT INTO unknown_sources(ip, first_seen, last_seen, hits, last_hostname, last_message)
+			SELECT $1::inet, $2::timestamptz, $3::timestamptz, $4::bigint, $5::text, $6::text
+			WHERE NOT EXISTS (SELECT 1 FROM devices WHERE ip = $1::inet) AND NOT EXISTS (SELECT 1 FROM device_ips WHERE ip = $1::inet)
 			ON CONFLICT (ip) DO UPDATE SET last_seen=EXCLUDED.last_seen, hits=unknown_sources.hits+EXCLUDED.hits,
 			last_hostname=EXCLUDED.last_hostname, last_message=EXCLUDED.last_message`,
 			netip.PrefixFrom(ip, ip.BitLen()), u.first, u.last, u.hits, u.host, u.msg)

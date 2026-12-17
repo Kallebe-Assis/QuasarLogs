@@ -40,7 +40,15 @@ type LogFilter struct {
 	Cursor      string // "unixnano:id" (página seguinte, mais antiga)
 	After       string // "unixnano:id" (só os mais novos, para o modo ao vivo)
 	Limit       int
+	Offset      int  // pula N logs (paginação por número de página)
+	FromEnd     bool // conta a posição a partir do mais antigo (página final sem varrer tudo)
 }
+
+// CountCap é até onde o total é contado exatamente; acima disso a tela mostra "200.000+".
+const CountCap = 200_000
+
+// MaxOffset limita o quanto se pode pular (de cada ponta) numa consulta.
+const MaxOffset = CountCap
 
 func parseCursor(c string) (time.Time, int64, error) {
 	a, b, ok := strings.Cut(c, ":")
@@ -148,13 +156,19 @@ func (s *Store) QueryLogs(ctx context.Context, f LogFilter) ([]LogEntry, error) 
 		}
 		args = append(args, t, id)
 		where += fmt.Sprintf(" AND (l.received_at, l.id) < ($%d, $%d)", len(args)-1, len(args))
+	} else if f.FromEnd {
+		order = "ORDER BY l.received_at ASC, l.id ASC"
 	}
 	if f.Limit <= 0 || f.Limit > 1000 {
 		f.Limit = 200
 	}
+	offset := ""
+	if f.Offset > 0 && f.After == "" {
+		offset = fmt.Sprintf(" OFFSET %d", min(f.Offset, MaxOffset))
+	}
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	rows, err := s.Pool.Query(ctx, fmt.Sprintf("%s WHERE %s %s LIMIT %d", logSelect, where, order, f.Limit), args...)
+	rows, err := s.Pool.Query(ctx, fmt.Sprintf("%s WHERE %s %s LIMIT %d%s", logSelect, where, order, f.Limit, offset), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -162,12 +176,31 @@ func (s *Store) QueryLogs(ctx context.Context, f LogFilter) ([]LogEntry, error) 
 	if err != nil {
 		return nil, err
 	}
-	if f.After != "" { // devolve sempre do mais novo para o mais antigo
+	if f.After != "" || (f.FromEnd && f.Cursor == "") { // devolve sempre do mais novo para o mais antigo
 		for i, j := 0, len(list)-1; i < j; i, j = i+1, j-1 {
 			list[i], list[j] = list[j], list[i]
 		}
 	}
 	return list, nil
+}
+
+// CountLogs conta os logs do filtro (sem cursor/posição) até CountCap. capped=true quando há mais que isso.
+func (s *Store) CountLogs(ctx context.Context, f LogFilter) (int64, bool, error) {
+	where, args, err := f.where()
+	if err != nil {
+		return 0, false, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	var n int64
+	err = s.Pool.QueryRow(ctx, fmt.Sprintf("SELECT count(*) FROM (SELECT 1 FROM logs l WHERE %s LIMIT %d) s", where, CountCap+1), args...).Scan(&n)
+	if err != nil {
+		return 0, false, err
+	}
+	if n > CountCap {
+		return CountCap, true, nil
+	}
+	return n, false, nil
 }
 
 // StreamLogs percorre todos os logs do filtro (exportação), chamando fn para cada um.
@@ -238,7 +271,7 @@ func (s *Store) Dashboard(ctx context.Context, silentHours int) (*Dashboard, err
 	if err != nil {
 		return nil, err
 	}
-	s.Pool.QueryRow(ctx, `SELECT count(*) FROM unknown_sources WHERE last_seen > now() - interval '24 hours'`).Scan(&d.Unknown24h)
+	s.Pool.QueryRow(ctx, `SELECT count(*) FROM unknown_sources u WHERE u.last_seen > now() - interval '24 hours' AND NOT EXISTS (SELECT 1 FROM devices d WHERE d.ip = u.ip) AND NOT EXISTS (SELECT 1 FROM device_ips x WHERE x.ip = u.ip)`).Scan(&d.Unknown24h)
 
 	since := time.Now().UTC().Truncate(time.Hour).Add(-23 * time.Hour)
 	rows, err := s.Pool.Query(ctx, `SELECT severity, sum(count)::bigint FROM log_stats_hourly WHERE hour >= $1 GROUP BY severity`, since)

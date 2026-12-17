@@ -62,7 +62,7 @@ porta 7070. Sem terminal os scripts não perguntam nada: a porta vem do cadastro
 | Configurações > Integração NetQuasar | **URL do webhook**, segredo HMAC (mostrar/gerar novo), origens permitidas, histórico de recebimentos; URL do NetQuasar + **puxar a lista** (1×/dia por padrão, botão «Importar agora») |
 | Configurações > Rede | **IP/máscara, gateway, DNS** do contêiner e **porta da interface web**, ambos com desfazer automático em 2 min se não confirmar |
 | Configurações > Usuários | administradores e operadores |
-| Configurações > Sistema | estado dos serviços, ingestão, reiniciar rsyslog, auditoria |
+| Configurações > Sistema | estado dos serviços, ingestão, reiniciar rsyslog, auditoria, **atualizações** (verifica as versões publicadas e atualiza com um clique) |
 | NAT (CGNAT) | busca **IP público + porta + horário → IP privado** (ou por IP privado), exporta CSV; espaço/crescimento do NAT; modo (agrupar / cada linha / ignorar), janela, retenção e limite de espaço do NAT |
 
 ### NAT (CGNAT) agrupado
@@ -116,6 +116,14 @@ bash /opt/quasarlogs/atualizar.sh quasarlogs-0.2.0-linux-amd64.tar.gz   # ou uma
 bash /opt/quasarlogs/atualizar.sh --reverter                            # volta manualmente para a versão anterior
 bash /opt/quasarlogs/desinstalar.sh                                     # pergunta: simples ou completa
 ```
+
+**Pela interface:** *Configurações > Sistema > Atualizações* lista as versões publicadas no GitHub (Releases
+`build-<commit>` que o GitHub Actions gera a cada push na main, e tags `v*`) mais novas que a instalada, e o menu
+mostra «Atualização disponível» para os administradores. Procura sozinho a cada 12 horas (ou no botão «Verificar
+agora»). «Atualizar» roda o mesmo `atualizar.sh` numa unidade própria do systemd (`quasarlogs-update`), com as
+cópias de segurança, verificações e volta automática; a tela acompanha o registro até o fim. Só aceita pacotes do
+repositório configurado (`QL_UPDATE_REPO`, padrão `Kallebe-Assis/QuasarLogs`). Precisa de acesso a
+`api.github.com` e `github.com`.
 
 Todos os scripts conferem cada etapa e mostram **✔ ok, ! aviso, ✘ erro**, com um resumo no fim e o registro
 completo em `/var/log/quasarlogs/`. Saem com código 0 só se não houver erro, então o `verificar.sh` serve para

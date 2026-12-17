@@ -30,6 +30,7 @@ import (
 	"github.com/Kallebe-Assis/QuasarLogs/internal/settings"
 	"github.com/Kallebe-Assis/QuasarLogs/internal/store"
 	"github.com/Kallebe-Assis/QuasarLogs/internal/system"
+	"github.com/Kallebe-Assis/QuasarLogs/internal/update"
 	"github.com/Kallebe-Assis/QuasarLogs/internal/web"
 )
 
@@ -119,7 +120,11 @@ func main() {
 	lic := license.New(cfg.DataDir, buildinfo.Version)
 	lic.Start(ctx)
 
-	srv := &api.Server{Cfg: cfg, Pool: pool, Store: st, Settings: sm, Ingest: ing, Maint: mw, Nat: natAgg, Sys: sys, Web: web.FS(), License: lic}
+	// procura versões novas no GitHub (1 min depois de subir e a cada 12 h)
+	upd := update.New(cfg.UpdateRepo, cfg.DataDir)
+	upd.Start(ctx)
+
+	srv := &api.Server{Cfg: cfg, Pool: pool, Store: st, Settings: sm, Ingest: ing, Maint: mw, Nat: natAgg, Sys: sys, Web: web.FS(), License: lic, Update: upd}
 	httpSrv := &http.Server{Addr: cfg.HTTPAddr, Handler: srv.Router(), ReadHeaderTimeout: 15 * time.Second}
 	go srv.RunNetQuasarPull(ctx) // importação periódica do NetQuasar (export.json), se configurada
 	go func() {

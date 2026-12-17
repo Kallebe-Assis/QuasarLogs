@@ -119,6 +119,11 @@ function Shell({ children }: { children: ReactNode }) {
           <div>
             <b>{meta?.system_name || "Quasar Logs"}</b>
             <small>v{meta?.version}</small>
+            {meta?.update_available && (
+              <NavLink to="/configuracoes/sistema" className="update-pill" title={`Versão nova disponível: ${meta.update_available}`}>
+                Atualização disponível
+              </NavLink>
+            )}
           </div>
         </div>
         <nav className="nav">

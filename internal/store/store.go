@@ -382,7 +382,7 @@ type UnknownSource struct {
 
 func (s *Store) ListUnknown(ctx context.Context) ([]UnknownSource, error) {
 	rows, err := s.Pool.Query(ctx, `SELECT host(ip), first_seen, last_seen, hits, last_hostname, last_message
-		FROM unknown_sources ORDER BY last_seen DESC LIMIT 500`)
+		FROM unknown_sources u WHERE NOT EXISTS (SELECT 1 FROM devices d WHERE d.ip = u.ip) AND NOT EXISTS (SELECT 1 FROM device_ips x WHERE x.ip = u.ip) ORDER BY last_seen DESC LIMIT 500`)
 	if err != nil {
 		return nil, err
 	}

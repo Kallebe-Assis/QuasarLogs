@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { NavLink, Navigate, Route, Routes } from "react-router-dom";
-import { BookOpen, Copy, Eye, Globe, HardDrive, Link2, Network, RefreshCw, Save, Server, SlidersHorizontal, Users, Radio } from "lucide-react";
+import { BookOpen, Copy, Download, Eye, Globe, HardDrive, Link2, Network, RefreshCw, Save, Server, SlidersHorizontal, Users, Radio } from "lucide-react";
 import { api, fmtBytes, fmtDateTime, fmtNumber, IngestStats, LicenseStatus, matchText, Settings as S, SettingsResponse } from "../api";
 import { Alert, Check, Field, Highlight, Loading, NoResults, SearchBar, Spinner, useConfirm, useLoad, useMeta, useToast } from "../components/ui";
 import { UsersTab } from "./Users";
@@ -832,6 +832,200 @@ function PortCard() {
 
 // ---------------- Sistema ----------------
 
+interface Release {
+  tag: string;
+  name: string;
+  version: string;
+  commit: string;
+  published_at: string;
+  notes: string;
+  size: number;
+  page: string;
+}
+interface UpdateState {
+  repo: string;
+  current: { version: string; commit: string; build_date: string };
+  checked_at?: string;
+  error?: string;
+  latest?: Release;
+  available: Release[];
+  up_to_date: boolean;
+  known: boolean;
+  run?: { running: boolean; started_at?: string; finished: boolean; exit_code?: number; target?: string; output: string };
+}
+
+const relLabel = (r: Release) => `${r.version}${r.commit ? ` (${r.commit})` : ` (${r.tag})`}`;
+
+// Atualizações: procura versões novas nas Releases do GitHub e roda o atualizar.sh pelo helper.
+function UpdateCard() {
+  const toast = useToast();
+  const { ask, dialog } = useConfirm();
+  const [st, setSt] = useState<UpdateState | null>(null);
+  const [err, setErr] = useState("");
+  const [busy, setBusy] = useState<"" | "check" | "apply">("");
+  const [offline, setOffline] = useState(false); // serviço reiniciando durante a atualização
+  const [showLog, setShowLog] = useState(false);
+  const logRef = useRef<HTMLPreElement>(null);
+
+  const load = async () => {
+    try {
+      setSt(await api.get<UpdateState>("/system/update"));
+      setOffline(false);
+      setErr("");
+    } catch (e: any) {
+      if (st?.run?.running) setOffline(true);
+      else setErr(e.message);
+    }
+  };
+  useEffect(() => {
+    load();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const running = !!st?.run?.running;
+  // acompanha a atualização a cada 2 s (inclusive enquanto o serviço reinicia)
+  useEffect(() => {
+    if (!running) return;
+    const t = setInterval(load, 2000);
+    return () => clearInterval(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [running]);
+  useEffect(() => {
+    if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
+  }, [st?.run?.output, showLog]);
+
+  const check = async () => {
+    setBusy("check");
+    try {
+      const s = await api.post<UpdateState>("/system/update/check");
+      setSt(s);
+      if (s.error) toast("err", s.error);
+      else if (s.up_to_date) toast("ok", "Você já está na versão mais nova");
+    } catch (e: any) {
+      toast("err", e.message);
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const apply = async (r: Release) => {
+    const msg = (
+      <>
+        <p>
+          Atualizar o Quasar Logs de <b>{st?.current.version}</b> para <b>{relLabel(r)}</b>?
+        </p>
+        <p>
+          Antes de trocar, é feita cópia das configurações do banco e dos arquivos do programa. Depois, tudo é verificado de novo; se o
+          serviço não subir ou a coleta parar, ele <b>volta sozinho para a versão atual</b>.
+        </p>
+        <p className="hint">
+          A interface fica fora do ar por alguns segundos enquanto o serviço reinicia. Os logs continuam chegando (o rsyslog guarda e
+          entrega depois).
+        </p>
+      </>
+    );
+    if (!(await ask(msg))) return;
+    setBusy("apply");
+    try {
+      setSt(await api.post<UpdateState>("/system/update/apply", { tag: r.tag }));
+      setShowLog(true);
+    } catch (e: any) {
+      toast("err", e.message);
+    } finally {
+      setBusy("");
+    }
+  };
+
+  if (!st) return err ? <Alert kind="bad">{err}</Alert> : null;
+  const run = st.run;
+  const cur = st.current;
+  const candidates = st.known ? st.available : st.latest ? [st.latest] : [];
+  const ok = run?.finished && run.exit_code === 0;
+  const changed = ok && !!run?.target && !run.target.includes(cur.commit || "\u0000"); // a página ainda é da versão antiga
+
+  return (
+    <div className="card mb">
+      <div className="card-head">
+        <h2>Atualizações</h2>
+        <button className="btn sm" onClick={check} disabled={!!busy || running}>
+          {busy === "check" ? <Spinner size={13} /> : <RefreshCw size={13} />} Verificar agora
+        </button>
+      </div>
+      <p>
+        Versão instalada: <b>{cur.version}</b>
+        {cur.commit && <span className="mono"> ({cur.commit})</span>}
+        {cur.build_date && <span className="hint"> · gerada em {fmtDateTime(cur.build_date)}</span>}{" "}
+        {!running && st.up_to_date && <span className="badge ok">Em dia</span>}
+        {!running && st.known && st.available.length > 0 && <span className="badge info">{st.available.length} versão(ões) nova(s)</span>}
+      </p>
+      {st.error && <Alert kind="warn">{st.error}</Alert>}
+
+      {running && (
+        <Alert kind="warn">
+          <Spinner size={13} /> <b>Atualizando para {run?.target}…</b>{" "}
+          {offline ? "O serviço está reiniciando; esta tela volta sozinha em instantes." : "Acompanhe abaixo. Não precisa ficar nesta tela."}
+        </Alert>
+      )}
+      {!running && run?.finished && (
+        <Alert kind={ok ? "ok" : "bad"}>
+          {ok ? (
+            <>
+              <b>Atualização para {run.target} concluída.</b>{" "}
+              {changed && (
+                <button className="btn sm" onClick={() => window.location.reload()}>
+                  Recarregar a página
+                </button>
+              )}
+            </>
+          ) : (
+            <>
+              <b>A atualização para {run.target} não foi concluída</b> (código {run.exit_code}). Se a troca chegou a acontecer, a
+              versão anterior foi restaurada. Veja o registro abaixo.
+            </>
+          )}
+        </Alert>
+      )}
+
+      {!running && candidates.length > 0 && (
+        <div className="releases">
+          {!st.known && <p className="hint">Não deu para identificar a versão instalada; esta é a mais nova publicada:</p>}
+          {candidates.slice(0, 5).map((r, i) => (
+            <div key={r.tag} className="release">
+              <div>
+                <b>{relLabel(r)}</b> {i === 0 && <span className="badge ok">mais nova</span>}
+                <span className="hint"> · publicada em {fmtDateTime(r.published_at)}</span>
+                {r.notes && <div className="release-notes">{r.notes.split("\n")[0]}</div>}
+              </div>
+              <button className={`btn sm ${i === 0 ? "primary" : ""}`} onClick={() => apply(r)} disabled={!!busy}>
+                {busy === "apply" ? <Spinner size={13} /> : <Download size={13} />} Atualizar
+              </button>
+            </div>
+          ))}
+          {candidates.length > 5 && <p className="hint">e mais {candidates.length - 5} versão(ões) anteriores.</p>}
+        </div>
+      )}
+
+      {run && (
+        <>
+          <button className="linkbtn" onClick={() => setShowLog(!showLog)}>
+            {showLog || running ? "Esconder" : "Ver"} registro da {running ? "atualização" : "última atualização"}
+          </button>
+          {(showLog || running) && (
+            <pre ref={logRef} className="update-log">
+              {run.output || "Iniciando…"}
+            </pre>
+          )}
+        </>
+      )}
+      <p className="hint mt">
+        {st.checked_at ? `Última verificação: ${fmtDateTime(st.checked_at)}. ` : ""}
+        Procura automaticamente a cada 12 horas em github.com/{st.repo}. Pela linha de comando: <span className="mono">bash /opt/quasarlogs/atualizar.sh</span>
+      </p>
+      {dialog}
+    </div>
+  );
+}
+
 // Licença da Central NQ (check-in a cada 5 min; ver internal/license).
 function LicenseCard() {
   const toast = useToast();
@@ -935,6 +1129,7 @@ function SystemTab() {
   return (
     <>
       <LicenseCard />
+      <UpdateCard />
       <div className="grid two">
         <div className="card">
           <div className="row between">

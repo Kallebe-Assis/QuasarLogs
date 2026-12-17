@@ -72,6 +72,8 @@ export interface User {
 
 export interface Meta {
   version: string;
+  commit?: string;
+  update_available?: string;
   system_name: string;
   timezone: string;
   silent_after_hours: number;

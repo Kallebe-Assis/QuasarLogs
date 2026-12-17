@@ -25,6 +25,7 @@ import (
 	"github.com/Kallebe-Assis/QuasarLogs/internal/settings"
 	"github.com/Kallebe-Assis/QuasarLogs/internal/store"
 	"github.com/Kallebe-Assis/QuasarLogs/internal/system"
+	"github.com/Kallebe-Assis/QuasarLogs/internal/update"
 )
 
 const sessionCookie = "ql_session"
@@ -39,6 +40,7 @@ type Server struct {
 	Maint    *maint.Worker
 	Nat      *nat.Aggregator
 	Sys      *system.System
+	Update   *update.Checker
 	License  *license.Manager // licença da Central NQ (nil = desligada)
 	Web      fs.FS            // conteúdo de web/dist (pode ser nil no desenvolvimento)
 
@@ -121,6 +123,9 @@ func (s *Server) Router() http.Handler {
 				r.Post("/system/rsyslog/restart", s.rsyslogRestart)
 				r.Post("/system/maintenance", s.runMaintenance)
 				r.Get("/system/audit", s.audit)
+				r.Get("/system/update", s.updateState)
+				r.Post("/system/update/check", s.updateCheck)
+				r.Post("/system/update/apply", s.updateApply)
 
 				r.Get("/network", s.networkGet)
 				r.Post("/network/apply", s.networkApply)

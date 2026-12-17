@@ -298,3 +298,32 @@ th.sort:hover { color: var(--text); }
 .filters input:not([type="checkbox"]), .filters select, .form-grid input:not([type="checkbox"]), .form-grid select { height: 36px; box-sizing: border-box; }
 .steps { margin: 4px 0 14px; padding-left: 20px; line-height: 1.6; }
 .steps li { margin: 2px 0; }
+
+/* paginação dos logs: setas com o atualizar discreto no meio */
+.pager-count { color: var(--text); font-variant-numeric: tabular-nums; font-weight: 600; }
+.pager-nav { display: inline-flex; align-items: center; gap: 2px; padding: 2px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel2); }
+.icon-btn { display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 28px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--text); cursor: pointer; transition: background .12s, color .12s; }
+.icon-btn:hover:not(:disabled) { background: var(--accent-dim); color: var(--accent); }
+.icon-btn:disabled { opacity: .35; cursor: default; }
+.icon-btn.subtle { width: 24px; color: var(--muted); opacity: .75; }
+.icon-btn.subtle:hover:not(:disabled) { opacity: 1; }
+
+/* detalhe do log: compacto, informações numa faixa e ações pequenas na mesma área */
+.logdetail { gap: 8px; padding: 9px 12px; }
+.logdetail dl { display: flex; flex-wrap: wrap; gap: 4px 20px; }
+.logdetail dl > div { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+.logdetail dt { font-size: 11px; }
+.logdetail dd { margin: 0; font-size: 12.5px; }
+.logdetail .acts { gap: 4px; padding-top: 8px; }
+.logdetail .acts .btn { padding: 3px 9px; font-size: 12px; }
+
+/* atualizações (Configurações > Sistema) */
+.mb { margin-bottom: 14px; }
+.card-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+.card-head h2 { margin: 0; }
+.releases { display: flex; flex-direction: column; gap: 6px; margin: 10px 0; }
+.release { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 8px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel2); }
+.release-notes { color: var(--muted); font-size: 12.5px; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 70ch; }
+.update-log { max-height: 320px; overflow: auto; margin: 8px 0 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); font-family: var(--mono); font-size: 12px; line-height: 1.5; white-space: pre-wrap; }
+.update-pill { display: inline-block; margin-top: 3px; padding: 1px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; color: var(--accent); background: var(--accent-dim); text-decoration: none; }
+.update-pill:hover { filter: brightness(1.15); }

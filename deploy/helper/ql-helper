@@ -10,7 +10,11 @@
 #   port-apply PORTA SEGUNDOS          troca a porta da interface web e agenda o desfazer automático
 #   port-confirm                       cancela o desfazer automático da porta
 #   port-rollback                      volta a porta anterior (chamado pelo timer)
+#   update-start URL DESCRIÇÃO         roda o atualizar.sh com o pacote da Release (só do repositório configurado)
 set -euo pipefail
+# erro inesperado (set -e) não sai calado: o serviço mostra esta mensagem na tela
+trap 'echo "falha inesperada no helper ($cmd, linha $LINENO)" >&2' ERR
+cmd=""
 
 STAGING="/var/lib/quasarlogs/staging"
 NETBAK="/var/lib/quasarlogs/net-backup"
@@ -148,7 +152,7 @@ case "$cmd" in
     case "$port" in 514|10514|5432) die "a porta $port é usada pelo próprio sistema (syslog/banco)";; esac
     [[ "$secs" =~ ^[0-9]+$ ]] && (( secs >= 30 && secs <= 600 )) || die "tempo inválido"
     [[ -f "$ENVF" ]] || die "arquivo $ENVF não encontrado"
-    cur="$(grep -E '^QL_HTTP_ADDR=' "$ENVF" | head -1 | cut -d= -f2-)"; cur="${cur##*:}"; cur="${cur:-7070}"
+    cur="$(grep -E '^QL_HTTP_ADDR=' "$ENVF" | head -1 | cut -d= -f2- || true)"; cur="${cur##*:}"; cur="${cur:-7070}"
     [[ "$port" != "$cur" ]] || die "a interface já está na porta $port"
     # porta ocupada por outro programa (TCP, qualquer endereço)
     if ss -ltnH "sport = :$port" 2>/dev/null | grep -q .; then
@@ -191,6 +195,32 @@ case "$cmd" in
     restart_service_later 1
     logger -t quasarlogs "porta da interface web restaurada automaticamente (alteração não confirmada)"
     echo "porta anterior restaurada"
+    ;;
+
+  update-start)
+    url="${1:-}"; alvo="${2:-}"
+    repo="$(grep -E '^QL_UPDATE_REPO=' "$ENVF" 2>/dev/null | head -1 | cut -d= -f2- || true)"; repo="${repo:-Kallebe-Assis/QuasarLogs}"
+    [[ "$url" =~ ^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/releases/download/[A-Za-z0-9_.+-]+/quasarlogs-[0-9A-Za-z_.+-]+-linux-amd64\.tar\.gz$ ]] \
+      || die "endereço de pacote inválido"
+    [[ "${BASH_REMATCH[1]}" == "$repo" ]] || die "o pacote não é do repositório configurado ($repo)"
+    [[ "$alvo" =~ ^[A-Za-z0-9_.+()\ -]{0,80}$ ]] || die "descrição da versão inválida"
+    [[ -f /opt/quasarlogs/atualizar.sh ]] || die "atualizar.sh não encontrado em /opt/quasarlogs"
+    systemctl is-active --quiet quasarlogs-update && die "já há uma atualização em andamento"
+    systemctl reset-failed quasarlogs-update >/dev/null 2>&1 || true
+
+    UPD=/var/lib/quasarlogs/update
+    rm -rf "$UPD"
+    install -d -m 0750 -o root -g quasarlogs "$UPD"
+    date -u +%FT%TZ > "$UPD/inicio"
+    echo "$alvo" > "$UPD/alvo"
+    : > "$UPD/saida.log"
+    chmod 0644 "$UPD"/*
+    # unidade própria: segue rodando quando o atualizar.sh para e reinicia o serviço do Quasar Logs
+    systemd-run --quiet --collect --unit=quasarlogs-update --description="Quasar Logs: atualização pela interface" \
+      /bin/bash -c 'bash /opt/quasarlogs/atualizar.sh "$1" >> "$2/saida.log" 2>&1; rc=$?; echo "$rc" > "$2/resultado.tmp"; chmod 0644 "$2/resultado.tmp"; mv -f "$2/resultado.tmp" "$2/resultado"' \
+      _ "$url" "$UPD" || die "não consegui iniciar a atualização"
+    logger -t quasarlogs "atualização iniciada pela interface: $url" || true
+    echo "atualização iniciada"
     ;;
 
   *)

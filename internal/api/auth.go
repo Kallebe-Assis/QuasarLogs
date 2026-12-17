@@ -21,7 +21,7 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	if !dbOK {
 		code = 503
 	}
-	writeJSON(w, code, map[string]any{"ok": dbOK, "version": buildinfo.Version, "database": dbOK})
+	writeJSON(w, code, map[string]any{"ok": dbOK, "version": buildinfo.Version, "commit": buildinfo.Commit, "database": dbOK})
 }
 
 func (s *Server) setupStatus(w http.ResponseWriter, r *http.Request) {
@@ -356,5 +356,7 @@ func (s *Server) meta(w http.ResponseWriter, r *http.Request) {
 		"timezone":           g.Timezone,
 		"silent_after_hours": g.SilentAfterHours,
 		"user":               userFrom(r),
+		"commit":             buildinfo.Commit,
+		"update_available":   s.updateAvailableFor(r),
 	})
 }
