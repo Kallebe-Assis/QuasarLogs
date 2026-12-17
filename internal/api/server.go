@@ -78,6 +78,7 @@ func (s *Server) Router() http.Handler {
 		r.Post("/auth/login", s.login)
 		r.Post("/auth/logout", s.logout)
 		r.Post("/network/confirm", s.networkConfirm)
+		r.Post("/port/confirm", s.portConfirm)
 
 		// webhook do NetQuasar (autenticado por assinatura HMAC, sem sessão)
 		r.Post("/integrations/netquasar/devices", s.netquasarDevices)
@@ -123,6 +124,8 @@ func (s *Server) Router() http.Handler {
 
 				r.Get("/network", s.networkGet)
 				r.Post("/network/apply", s.networkApply)
+				r.Get("/port", s.portGet)
+				r.Post("/port/apply", s.portApply)
 
 				r.Get("/users", s.listUsers)
 				r.Post("/users", s.createUser)

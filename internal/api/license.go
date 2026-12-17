@@ -23,7 +23,7 @@ func (s *Server) licenseGate(next http.Handler) http.Handler {
 func licenseAlwaysOpen(p string) bool {
 	p = strings.TrimSuffix(p, "/")
 	switch p {
-	case "/api/v1/health", "/api/v1/license/status", "/api/v1/license/refresh", "/api/v1/setup/status":
+	case "/api/v1/health", "/api/v1/license/status", "/api/v1/license/refresh", "/api/v1/setup/status", "/api/v1/port/confirm":
 		return true
 	}
 	return false

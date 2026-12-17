@@ -10,6 +10,7 @@ import Nat from "./pages/Nat";
 import Devices from "./pages/Devices";
 import Settings from "./pages/Settings";
 import ConfirmNetwork from "./pages/ConfirmNetwork";
+import ConfirmPort from "./pages/ConfirmPort";
 import { ChangePassword } from "./pages/Users";
 import LicenseBlocked from "./pages/LicenseBlocked";
 
@@ -60,6 +61,7 @@ export default function App() {
 
   // a confirmação de rede funciona sem login (o IP mudou e a sessão ficou no endereço antigo)
   if (loc.pathname === "/confirmar-rede") return <ConfirmNetwork />;
+  if (loc.pathname === "/confirmar-porta") return <ConfirmPort />;
   if (state === "loading") return <Loading />;
   if (state === "blocked" && lic)
     return (

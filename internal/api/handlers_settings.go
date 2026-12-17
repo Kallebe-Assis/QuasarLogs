@@ -341,6 +341,62 @@ func (s *Server) networkApply(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"pending": p, "token": p.Token})
 }
 
+// ---------------- porta da interface web ----------------
+
+func (s *Server) httpPort() int {
+	_, p, err := net.SplitHostPort(s.Cfg.HTTPAddr)
+	if err != nil {
+		p = strings.TrimPrefix(s.Cfg.HTTPAddr, ":")
+	}
+	n, _ := strconv.Atoi(p)
+	return n
+}
+
+func (s *Server) portGet(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, s.Sys.ReadPort(s.httpPort()))
+}
+
+func (s *Server) portApply(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Port int `json:"port"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	cur := s.httpPort()
+	if err := system.ValidatePort(in.Port, cur); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	p, err := s.Sys.ApplyPort(r.Context(), in.Port, cur)
+	if err != nil {
+		if errors.Is(err, system.ErrUnavailable) {
+			writeErr(w, 501, err.Error())
+			return
+		}
+		writeErr(w, 400, "falha ao trocar a porta: "+err.Error())
+		return
+	}
+	s.record(r, "porta.aplicou", map[string]any{"de": cur, "para": in.Port})
+	writeJSON(w, 200, map[string]any{"token": p.Token, "old_port": p.OldPort, "new_port": p.NewPort, "expires_at": p.ExpiresAt})
+}
+
+// portConfirm é público (vale pelo código de uso único): é chamado pela página aberta na porta nova.
+func (s *Server) portConfirm(w http.ResponseWriter, r *http.Request) {
+	var in struct{ Token string }
+	if err := readJSON(r, &in); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	if err := s.Sys.ConfirmPort(r.Context(), strings.TrimSpace(in.Token), s.httpPort()); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	s.Store.Audit(r.Context(), nil, "", "porta.confirmou", map[string]any{"porta": s.httpPort()}, s.clientIP(r))
+	writeJSON(w, 200, map[string]any{"ok": true, "port": s.httpPort()})
+}
+
 // networkConfirm é público: depois da troca de IP o navegador perde a sessão (outro endereço),
 // então a confirmação vale pelo código de uso único gerado na hora de aplicar.
 func (s *Server) networkConfirm(w http.ResponseWriter, r *http.Request) {

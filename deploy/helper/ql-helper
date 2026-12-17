@@ -7,10 +7,15 @@
 #   net-apply IFACE INTERFACES RESOLV SEGUNDOS   troca a rede e agenda o desfazer automático
 #   net-confirm                        cancela o desfazer automático
 #   net-rollback                       restaura a rede anterior (chamado pelo timer)
+#   port-apply PORTA SEGUNDOS          troca a porta da interface web e agenda o desfazer automático
+#   port-confirm                       cancela o desfazer automático da porta
+#   port-rollback                      volta a porta anterior (chamado pelo timer)
 set -euo pipefail
 
 STAGING="/var/lib/quasarlogs/staging"
 NETBAK="/var/lib/quasarlogs/net-backup"
+PORTBAK="/var/lib/quasarlogs/port-backup"
+ENVF="/etc/quasarlogs/quasarlogs.env"
 RSYSLOG_CONF="/etc/rsyslog.d/10-quasarlogs.conf"
 SELF="/opt/quasarlogs/bin/ql-helper"
 
@@ -27,6 +32,22 @@ staged() {
 # grava o resolv.conf sem apagá-lo (pode ser montado pelo LXC/Docker); link simbólico é trocado por arquivo
 write_resolv() {
   if [[ -L /etc/resolv.conf ]]; then rm -f /etc/resolv.conf; install -m 0644 "$1" /etc/resolv.conf; else cat "$1" > /etc/resolv.conf; fi
+}
+
+# reinicia o serviço por fora (unidade própria): o pedido HTTP que chamou o helper consegue responder antes
+restart_service_later() {
+  systemd-run --quiet --collect --unit="quasarlogs-port-restart-$(date +%s%N)" \
+    /bin/bash -c "sleep ${1:-2}; systemctl restart quasarlogs" || die "não consegui agendar o reinício do serviço"
+}
+
+# troca (ou acrescenta) QL_HTTP_ADDR no arquivo de ambiente, mantendo dono e permissões
+set_http_port() {
+  local tmp
+  tmp="$(mktemp "$ENVF.XXXXXX")"
+  grep -v '^QL_HTTP_ADDR=' "$ENVF" > "$tmp" || true
+  echo "QL_HTTP_ADDR=:$1" >> "$tmp"
+  chown --reference="$ENVF" "$tmp"; chmod --reference="$ENVF" "$tmp"
+  mv -f "$tmp" "$ENVF"
 }
 
 restart_iface() {
@@ -119,6 +140,57 @@ case "$cmd" in
     restart_iface "$iface"
     logger -t quasarlogs "rede restaurada automaticamente (alteração não confirmada)"
     echo "rede anterior restaurada"
+    ;;
+
+  port-apply)
+    port="${1:-}"; secs="${2:-120}"
+    [[ "$port" =~ ^[0-9]{1,5}$ ]] && (( port >= 1 && port <= 65535 )) || die "porta inválida"
+    case "$port" in 514|10514|5432) die "a porta $port é usada pelo próprio sistema (syslog/banco)";; esac
+    [[ "$secs" =~ ^[0-9]+$ ]] && (( secs >= 30 && secs <= 600 )) || die "tempo inválido"
+    [[ -f "$ENVF" ]] || die "arquivo $ENVF não encontrado"
+    cur="$(grep -E '^QL_HTTP_ADDR=' "$ENVF" | head -1 | cut -d= -f2-)"; cur="${cur##*:}"; cur="${cur:-7070}"
+    [[ "$port" != "$cur" ]] || die "a interface já está na porta $port"
+    # porta ocupada por outro programa (TCP, qualquer endereço)
+    if ss -ltnH "sport = :$port" 2>/dev/null | grep -q .; then
+      dono="$(ss -ltnpH "sport = :$port" 2>/dev/null | grep -o 'users:(("[^"]*' | head -1 | cut -d'"' -f2)"
+      die "a porta $port já está em uso${dono:+ por $dono}"
+    fi
+
+    systemctl stop quasarlogs-port-rollback.timer quasarlogs-port-rollback.service >/dev/null 2>&1 || true
+    systemctl reset-failed quasarlogs-port-rollback.timer quasarlogs-port-rollback.service >/dev/null 2>&1 || true
+
+    # guarda o arquivo original (só na primeira troca ainda não confirmada)
+    mkdir -p "$PORTBAK"; chmod 700 "$PORTBAK"
+    [[ -f "$PORTBAK/quasarlogs.env" ]] || cp -a "$ENVF" "$PORTBAK/quasarlogs.env"
+
+    # agenda o desfazer ANTES de mexer em qualquer coisa
+    systemd-run --quiet --unit=quasarlogs-port-rollback --on-active="${secs}s" --timer-property=AccuracySec=1s "$SELF" port-rollback \
+      || die "não consegui agendar o desfazer automático; nada foi alterado"
+
+    trap '"$SELF" port-rollback >/dev/null 2>&1; systemctl stop quasarlogs-port-rollback.timer >/dev/null 2>&1' ERR
+    set_http_port "$port"
+    grep -qx "QL_HTTP_ADDR=:$port" "$ENVF"
+    trap - ERR
+
+    restart_service_later 2
+    logger -t quasarlogs "porta da interface web trocada de $cur para $port (aguardando confirmação em ${secs}s)" || true
+    echo "porta $port aplicada; confirme em ${secs}s ou ela volta para $cur"
+    ;;
+
+  port-confirm)
+    systemctl stop quasarlogs-port-rollback.timer quasarlogs-port-rollback.service >/dev/null 2>&1 || true
+    rm -rf "$PORTBAK"
+    echo "porta confirmada"
+    ;;
+
+  port-rollback)
+    set +e
+    [[ -f "$PORTBAK/quasarlogs.env" ]] || { echo "nada para desfazer"; exit 0; }
+    cp -a "$PORTBAK/quasarlogs.env" "$ENVF"
+    rm -rf "$PORTBAK"
+    restart_service_later 1
+    logger -t quasarlogs "porta da interface web restaurada automaticamente (alteração não confirmada)"
+    echo "porta anterior restaurada"
     ;;
 
   *)

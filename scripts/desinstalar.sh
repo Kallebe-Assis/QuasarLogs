@@ -75,7 +75,7 @@ systemctl disable quasarlogs >/dev/null 2>&1
 [[ -f "$UNIT" ]] && run "unidade systemd removida" rm -f "$UNIT"
 run "systemd recarregado" systemctl daemon-reload
 systemctl reset-failed quasarlogs >/dev/null 2>&1
-systemctl stop quasarlogs-net-rollback.timer >/dev/null 2>&1
+systemctl stop quasarlogs-net-rollback.timer quasarlogs-port-rollback.timer >/dev/null 2>&1
 
 titulo "Removendo a configuração do rsyslog"
 [[ -f "$RSYSLOG_CONF" ]] && run "arquivo $RSYSLOG_CONF removido" rm -f "$RSYSLOG_CONF"

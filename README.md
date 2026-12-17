@@ -60,7 +60,7 @@ porta 7070. Sem terminal os scripts não perguntam nada: a porta vem do cadastro
 | Configurações > Coleta | portas UDP/TCP do syslog (reconfigura e reinicia o rsyslog na hora, validando antes), whitelist liga/desliga |
 | Configurações > Retenção | dias de retenção (padrão 90), limite de uso do disco, limpeza manual, tamanho de cada dia |
 | Configurações > Integração NetQuasar | **URL do webhook**, segredo HMAC (mostrar/gerar novo), origens permitidas, histórico de recebimentos; URL do NetQuasar + **puxar a lista** (1×/dia por padrão, botão «Importar agora») |
-| Configurações > Rede | **IP/máscara, gateway, DNS** do contêiner, com desfazer automático em 2 min se não confirmar |
+| Configurações > Rede | **IP/máscara, gateway, DNS** do contêiner e **porta da interface web**, ambos com desfazer automático em 2 min se não confirmar |
 | Configurações > Usuários | administradores e operadores |
 | Configurações > Sistema | estado dos serviços, ingestão, reiniciar rsyslog, auditoria |
 | NAT (CGNAT) | busca **IP público + porta + horário → IP privado** (ou por IP privado), exporta CSV; espaço/crescimento do NAT; modo (agrupar / cada linha / ignorar), janela, retenção e limite de espaço do NAT |
@@ -82,6 +82,13 @@ intervalo). Logs de bloco de portas (`NAT444:userbased`), Event e Threat continu
 > **Rede no LXC:** o Proxmox reescreve `/etc/network/interfaces` ao reiniciar o contêiner. Ao aplicar a rede pela
 > interface, o Quasar Logs cria `/etc/network/.pve-ignore.interfaces` para o Proxmox não desfazer a mudança. A tela
 > do Proxmox continua mostrando o IP antigo; se o *IP filter* do firewall do Proxmox estiver ligado, libere o novo.
+
+> **Porta da interface web:** em *Configurações > Rede > Porta da interface web*. O serviço reinicia na porta nova
+> (a coleta pelo rsyslog não para) e o navegador abre `http://IP:PORTA_NOVA/confirmar-porta`, que confirma sozinho.
+> Se esse endereço não abrir (firewall, proxy), a porta anterior volta sozinha em 2 minutos. Não aceita 514, 10514
+> nem 5432 (usadas pelo sistema) nem porta já ocupada. Libere a porta nova no firewall antes; se houver proxy
+> reverso (HTTPS) na frente, ajuste o proxy também. Pela linha de comando: `QL_HTTP_ADDR=:PORTA` em
+> `/etc/quasarlogs/quasarlogs.env` e `systemctl restart quasarlogs`.
 
 ## Licença (Central NQ)
 

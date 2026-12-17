@@ -720,8 +720,113 @@ function NetworkTab() {
           )}
         </div>
       </div>
+      <PortCard />
       {dialog}
     </>
+  );
+}
+
+interface PortState {
+  port: number;
+  can_apply: boolean;
+  pending?: { old_port: number; new_port: number; expires_at: string };
+}
+
+// Porta da interface web: troca com confirmação pelo endereço novo e volta sozinha em 2 minutos.
+function PortCard() {
+  const toast = useToast();
+  const { ask, dialog } = useConfirm();
+  const { data, error, reload } = useLoad(() => api.get<PortState>("/port"));
+  const [port, setPort] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [go, setGo] = useState<{ url: string; at: number; expires: number } | null>(null);
+  const [now, setNow] = useState(Date.now());
+
+  const urlFor = (p: number, path = "/") => `${window.location.protocol}//${window.location.hostname}:${p}${path}`;
+
+  useEffect(() => {
+    if (data && !port) setPort(String(data.port));
+  }, [data, port]);
+
+  const pend = data?.pending;
+  const ticking = !!go || !!pend;
+  useEffect(() => {
+    if (!ticking) return;
+    const t = setInterval(() => setNow(Date.now()), 500);
+    return () => clearInterval(t);
+  }, [ticking]);
+
+  // depois de aplicar, leva o navegador para a página de confirmação na porta nova
+  useEffect(() => {
+    if (go && now >= go.at) window.location.href = go.url;
+  }, [go, now]);
+
+  const apply = async () => {
+    const n = Number(port);
+    if (!Number.isInteger(n) || n < 1 || n > 65535) return toast("err", "Porta inválida: use um número de 1 a 65535");
+    const msg = (
+      <>
+        <p>
+          A interface web vai sair da porta <b>{data?.port}</b> e passar para a porta <b>{n}</b>. O serviço reinicia (a coleta de
+          logs continua pelo rsyslog e nada se perde).
+        </p>
+        <p>
+          Em seguida este navegador abre <span className="mono">{urlFor(n)}</span> e confirma sozinho. Se esse endereço não abrir
+          (firewall, proxy), a porta <b>{data?.port}</b> volta sozinha em <b>2 minutos</b>.
+        </p>
+        <p className="hint">Libere a porta nova no firewall antes. Se você acessa por um proxy reverso (HTTPS), ajuste o proxy também.</p>
+      </>
+    );
+    if (!(await ask(msg))) return;
+    setBusy(true);
+    try {
+      const r = await api.post<any>("/port/apply", { port: n });
+      setGo({ url: urlFor(r.new_port, `/confirmar-porta?token=${r.token}`), at: Date.now() + 5000, expires: new Date(r.expires_at).getTime() });
+    } catch (e: any) {
+      toast("err", e.message);
+      reload();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (!data) return error ? <Alert kind="bad">{error}</Alert> : null;
+  const goLeft = go ? Math.max(0, Math.ceil((go.at - now) / 1000)) : 0;
+  const pendLeft = pend ? Math.max(0, Math.round((new Date(pend.expires_at).getTime() - now) / 1000)) : 0;
+
+  return (
+    <div className="card mt">
+      <h2>Porta da interface web</h2>
+      {go ? (
+        <Alert kind="warn">
+          <b>Porta trocada.</b> Abrindo{" "}
+          <a href={go.url}>{go.url.split("/confirmar-porta")[0]}</a> em {goLeft} s para confirmar… Se a página não abrir, volte a{" "}
+          <span className="mono">{urlFor(data.port)}</span> depois de 2 minutos: a porta anterior terá voltado.
+        </Alert>
+      ) : pend && pendLeft > 0 ? (
+        <Alert kind="warn">
+          Troca da porta {pend.old_port} para {pend.new_port} aguardando confirmação ({pendLeft} s). Abra{" "}
+          <a href={urlFor(pend.new_port)}>{urlFor(pend.new_port)}</a>; sem confirmação, a porta {pend.old_port} volta sozinha.
+        </Alert>
+      ) : null}
+      {!data.can_apply && <Alert kind="warn">Este ambiente não tem o helper do sistema instalado: a porta só pode ser consultada.</Alert>}
+      <p>
+        A interface responde em <span className="mono">{urlFor(data.port)}</span>.
+      </p>
+      <div className="form-grid">
+        <Field label="Nova porta" hint="De 1 a 65535. Não use 514 (syslog), 10514 nem 5432 (usadas pelo sistema).">
+          <input type="number" min={1} max={65535} value={port} onChange={(e) => setPort(e.target.value)} />
+        </Field>
+      </div>
+      <button
+        className="btn primary"
+        onClick={apply}
+        disabled={busy || !data.can_apply || !!go || (!!pend && pendLeft > 0) || port === String(data.port) || !port}
+      >
+        {busy ? <Spinner size={14} /> : <Server size={14} />} Trocar porta com confirmação
+      </button>
+      {dialog}
+    </div>
   );
 }
 
