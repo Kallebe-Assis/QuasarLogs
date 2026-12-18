@@ -77,6 +77,9 @@ func (s *Server) verifyWebhook(r *http.Request) ([]byte, int, error) {
 		return nil, 401, errors.New("horário fora da tolerância de 5 minutos (confira o NTP dos dois servidores)")
 	}
 	sig := strings.TrimPrefix(strings.TrimSpace(r.Header.Get(sigHeader)), "sha256=")
+	if sig == "" && isNativeNetQuasar(r) {
+		return nil, 401, errors.New("o NetQuasar mandou sem assinatura: preencha no webhook de equipamentos de lá o segredo deste Quasar Logs")
+	}
 	got, err := hex.DecodeString(sig)
 	if err != nil || len(got) != sha256.Size {
 		return nil, 401, errors.New("cabeçalho " + sigHeader + " ausente ou inválido")
@@ -179,8 +182,11 @@ func (s *Server) netquasarDevices(w http.ResponseWriter, r *http.Request) {
 //	devices.sync                    → lotes de 200 com o mesmo sync_id; no último (last_page) desativa quem não veio
 //	webhook.test                    → só confirma (aparece em Últimos recebimentos)
 
+// isNativeNetQuasar: o NetQuasar sempre manda X-NetQuasar-Event/Timestamp; a assinatura só vai quando o webhook
+// lá tem segredo — por isso não dá para depender só dela (sem segredo, o erro diria «X-QL-Timestamp ausente»).
 func isNativeNetQuasar(r *http.Request) bool {
-	return r.Header.Get("X-NetQuasar-Signature") != ""
+	return r.Header.Get("X-NetQuasar-Signature") != "" || r.Header.Get("X-NetQuasar-Event") != "" ||
+		r.Header.Get("X-NetQuasar-Timestamp") != ""
 }
 
 type nativeBody struct {
