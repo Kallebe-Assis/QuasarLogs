@@ -128,7 +128,7 @@ function Shell({ children }: { children: ReactNode }) {
         </div>
         <nav className="nav">
           <NavLink to="/" end>
-            <LayoutDashboard size={17} /> Painel
+            <LayoutDashboard size={17} /> Dashboard
           </NavLink>
           <NavLink to="/logs">
             <FileText size={17} /> Logs

@@ -1,5 +1,5 @@
-import { Component, createContext, ErrorInfo, ReactNode, useCallback, useContext, useEffect, useMemo, useState } from "react";
-import { AlertTriangle, ArrowDown, ArrowUp, CheckCircle2, Info, Search, X, XCircle } from "lucide-react";
+import { Component, createContext, ErrorInfo, ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { AlertTriangle, ArrowDown, ArrowUp, CheckCircle2, ChevronDown, Info, Search, X, XCircle } from "lucide-react";
 import { Meta, SEVERITIES } from "../api";
 
 // ---------- contexto da sessão ----------
@@ -14,6 +14,13 @@ type Toast = { id: number; kind: "ok" | "err" | "info"; text: string };
 const ToastContext = createContext<(kind: Toast["kind"], text: string) => void>(() => {});
 export const useToast = () => useContext(ToastContext);
 
+// «Atualizar» com retorno visível: spinner no meio da tela com o fundo borrado por pelo menos 2 s e um aviso no
+// canto dizendo se deu certo. Uso: const refresh = useRefresh(); refresh(() => carregar(), "Serviços atualizados")
+type RefreshFn = <T>(fn: () => Promise<T>, okText?: string | ((r: T) => string)) => Promise<boolean>;
+const RefreshContext = createContext<RefreshFn>(async (fn) => (await fn(), true));
+export const useRefresh = () => useContext(RefreshContext);
+const MIN_REFRESH_MS = 2000;
+
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [list, setList] = useState<Toast[]>([]);
   const push = useCallback((kind: Toast["kind"], text: string) => {
@@ -21,9 +28,37 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     setList((l) => [...l, { id, kind, text }]);
     setTimeout(() => setList((l) => l.filter((t) => t.id !== id)), kind === "err" ? 7000 : 4000);
   }, []);
+  const [busy, setBusy] = useState(0);
+  const refresh = useCallback<RefreshFn>(
+    async (fn, okText) => {
+      setBusy((n) => n + 1);
+      const min = new Promise((r) => setTimeout(r, MIN_REFRESH_MS));
+      try {
+        const [r] = await Promise.all([fn(), min]);
+        push("ok", typeof okText === "function" ? okText(r) : okText || "Dados atualizados");
+        return true;
+      } catch (e: any) {
+        await min;
+        push("err", e?.message ? `Não deu para atualizar: ${e.message}` : "Não deu para atualizar");
+        return false;
+      } finally {
+        setBusy((n) => n - 1);
+      }
+    },
+    [push],
+  );
   return (
     <ToastContext.Provider value={push}>
+      <RefreshContext.Provider value={refresh}>
       {children}
+      {busy > 0 && (
+        <div className="busy-overlay" role="status" aria-live="polite">
+          <div className="busy-box">
+            <Spinner size={34} />
+            <span>Atualizando…</span>
+          </div>
+        </div>
+      )}
       <div className="toasts">
         {list.map((t) => (
           <div key={t.id} className={`toast ${t.kind}`}>
@@ -31,6 +66,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           </div>
         ))}
       </div>
+      </RefreshContext.Provider>
     </ToastContext.Provider>
   );
 }
@@ -167,7 +203,14 @@ export function useLoad<T>(fn: () => Promise<T>, deps: unknown[] = []) {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [...deps, tick]);
-  return { data, error, loading, reload: () => setTick((t) => t + 1), setData };
+  // refresh: busca de novo e devolve a promessa (para o useRefresh mostrar sucesso ou erro)
+  const refresh = async () => {
+    const d = await fn();
+    setData(d);
+    setError("");
+    return d;
+  };
+  return { data, error, loading, reload: () => setTick((t) => t + 1), refresh, setData };
 }
 
 // ---------- proteção contra erro de renderização ----------
@@ -271,4 +314,130 @@ export function ipKey(ip: string): string {
     .split(".")
     .map((n) => n.padStart(3, "0"))
     .join(".");
+}
+
+// ---------- data e hora sempre em 24 h ----------
+// O <input type="datetime-local"> segue o idioma do navegador (12 h com AM/PM em navegadores em inglês).
+// Aqui a data usa o calendário do navegador e a hora é digitada como HH:MM:SS (24 h).
+// value/onChange no mesmo formato do datetime-local: "AAAA-MM-DDTHH:MM:SS".
+export function DateTime24({ value, onChange, seconds = true }: { value: string; onChange: (v: string) => void; seconds?: boolean }) {
+  const [date, time] = (value || "").split("T");
+  const norm = (t: string) => (t || "").slice(0, seconds ? 8 : 5);
+  const [txt, setTxt] = useState(norm(time));
+  const typed = useRef<string | null>(null); // hora que acabou de sair daqui (não reescreve o que está sendo digitado)
+  useEffect(() => {
+    if (typed.current !== null && typed.current === time) return;
+    typed.current = null;
+    setTxt(norm(time));
+  }, [time]); // eslint-disable-line react-hooks/exhaustive-deps
+  const re = seconds ? /^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/ : /^([01]\d|2[0-3]):[0-5]\d$/;
+  const valid = re.test(txt) || (txt === "" && !date);
+  const emit = (d: string, t: string) => {
+    if (!d) return onChange("");
+    const full = t.length === 5 && seconds ? `${t}:00` : t || (seconds ? "00:00:00" : "00:00");
+    typed.current = full;
+    onChange(`${d}T${full}`);
+  };
+  const typeTime = (raw: string) => {
+    // aceita só dígitos e ":"; põe os ":" sozinho (1430 → 14:30)
+    let v = raw.replace(/[^\d:]/g, "");
+    if (!v.includes(":")) v = v.replace(/^(\d{2})(\d{1,2})?(\d{1,2})?$/, (_, a, b, c) => [a, b, c].filter(Boolean).join(":"));
+    v = v.slice(0, seconds ? 8 : 5);
+    setTxt(v);
+    if (re.test(v)) emit(date || "", v);
+  };
+  return (
+    <div className="dt24">
+      <input type="date" value={date || ""} onChange={(e) => emit(e.target.value, re.test(txt) ? txt : "")} />
+      <input
+        className={`dt24-time ${valid ? "" : "invalid"}`}
+        value={txt}
+        onChange={(e) => typeTime(e.target.value)}
+        onBlur={() => !re.test(txt) && setTxt(norm(time))} // hora incompleta: volta para a que está valendo
+        placeholder={seconds ? "HH:MM:SS" : "HH:MM"}
+        inputMode="numeric"
+        title="Hora no formato 24 h (00:00 a 23:59)"
+        aria-label="Hora (24 h)"
+      />
+    </div>
+  );
+}
+
+// ---------- menu de múltipla escolha ----------
+// Botão que abre uma lista com caixas de marcar (em vez de mostrar todas as opções na tela).
+export function MultiSelect({
+  options,
+  selected,
+  onChange,
+  placeholder = "Todos",
+}: {
+  options: { value: string; label: string; hint?: string }[];
+  selected: Set<string>;
+  onChange: (s: Set<string>) => void;
+  placeholder?: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const [pos, setPos] = useState<React.CSSProperties>({});
+  const ref = useRef<HTMLDivElement>(null);
+  const toggleOpen = () => {
+    if (!open && ref.current) {
+      // posição fixa na tela: não fica escondida dentro da área com rolagem do modal
+      const r = ref.current.getBoundingClientRect();
+      const up = window.innerHeight - r.bottom < 300 && r.top > window.innerHeight - r.bottom;
+      setPos({ position: "fixed", left: r.left, width: Math.max(r.width, 220), ...(up ? { bottom: window.innerHeight - r.top + 4 } : { top: r.bottom + 4 }) });
+    }
+    setOpen(!open);
+  };
+  useEffect(() => {
+    if (!open) return;
+    const close = (e: MouseEvent) => ref.current && !ref.current.contains(e.target as Node) && setOpen(false);
+    const esc = (e: KeyboardEvent) => e.key === "Escape" && (e.stopPropagation(), setOpen(false));
+    // rolar a página/modal tiraria o menu do lugar: fecha (rolar a própria lista não conta)
+    const scroll = (e: Event) => ref.current && !ref.current.contains(e.target as Node) && setOpen(false);
+    document.addEventListener("mousedown", close);
+    document.addEventListener("keydown", esc, true);
+    document.addEventListener("scroll", scroll, true);
+    window.addEventListener("resize", () => setOpen(false), { once: true });
+    return () => {
+      document.removeEventListener("mousedown", close);
+      document.removeEventListener("keydown", esc, true);
+      document.removeEventListener("scroll", scroll, true);
+    };
+  }, [open]);
+  const names = options.filter((o) => selected.has(o.value)).map((o) => o.label);
+  const label = names.length === 0 ? placeholder : names.length <= 2 ? names.join(", ") : `${names.slice(0, 2).join(", ")} +${names.length - 2}`;
+  const flip = (v: string) => {
+    const n = new Set(selected);
+    n.has(v) ? n.delete(v) : n.add(v);
+    onChange(n);
+  };
+  return (
+    <div className="msel" ref={ref}>
+      <button type="button" className={`msel-btn ${names.length ? "has" : ""}`} onClick={toggleOpen} aria-expanded={open}>
+        <span className="msel-label">{label}</span>
+        <ChevronDown size={13} />
+      </button>
+      {open && (
+        <div className="msel-pop" style={pos}>
+          <div className="msel-head">
+            <span className="hint">{names.length ? `${names.length} marcado(s)` : "Nenhum marcado = todos"}</span>
+            {names.length > 0 && (
+              <button type="button" className="linkbtn" onClick={() => onChange(new Set())}>
+                limpar
+              </button>
+            )}
+          </div>
+          <div className="msel-list">
+            {options.map((o) => (
+              <label key={o.value} className="checkitem">
+                <input type="checkbox" checked={selected.has(o.value)} onChange={() => flip(o.value)} />
+                <span>{o.label}</span>
+                {o.hint && <span className="hint">{o.hint}</span>}
+              </label>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
 }

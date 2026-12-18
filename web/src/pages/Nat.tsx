@@ -1,7 +1,7 @@
 import { FormEvent, useEffect, useState } from "react";
 import { ArrowLeftRight, ArrowRight, ChevronDown, ChevronRight, Download, PauseCircle, RefreshCw, Save, Search } from "lucide-react";
 import { api, Device, fmtBytes, fmtDateTime, fmtNumber, getTimezone, isoToZonedInput, NatPair, NatRow, NatSettings, NatStatus, zonedInputToISO } from "../api";
-import { Alert, Field, LoadBar, Loading, Spinner, useIsAdmin, useLoad, useToast } from "../components/ui";
+import { Alert, DateTime24, Field, LoadBar, Loading, Spinner, useIsAdmin, useLoad, useRefresh, useToast } from "../components/ui";
 
 // Consulta de NAT (CGNAT): por onde cada IP privado saiu (IP público) e em qual equipamento. Serve para ofícios
 // (Marco Civil: quem usava um IP público + porta num horário) e para o dia a dia (por onde o cliente está saindo).
@@ -40,6 +40,7 @@ export default function Nat() {
   const isAdmin = useIsAdmin();
   const status = useLoad(() => api.get<NatStatus>("/nat/status"));
   const devices = useLoad(() => api.get<Device[]>("/devices"));
+  const runRefresh = useRefresh();
   const [f, setF] = useState<Form>({ device: "", public_ip: "", port: "", private_ip: "", at: isoToZonedInput(new Date().toISOString()), margin: 15 });
   const [items, setItems] = useState<NatPair[] | null>(null);
   const [busy, setBusy] = useState(false);
@@ -57,7 +58,7 @@ export default function Nat() {
   const set = (k: keyof Form) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) =>
     setF({ ...f, [k]: k === "margin" ? Number(e.target.value) : e.target.value });
 
-  const run = async (q: Form) => {
+  const run = async (q: Form, quiet = false): Promise<string> => {
     setBusy(true);
     setErr("");
     setOpen(null);
@@ -68,13 +69,23 @@ export default function Nat() {
       setAsked({ ...q });
     } catch (e: any) {
       setErr(e.message);
-      toast("err", e.message);
+      if (!quiet) toast("err", e.message);
+      return e.message;
     } finally {
       setBusy(false);
     }
+    return "";
   };
   // sem mexer na data, «Buscar» usa o horário de agora (não o de quando a tela abriu)
   const [atTouched, setAtTouched] = useState(false);
+  // «Atualizar» do topo: refaz a busca atual (com o horário de agora, se a data não foi mexida)
+  const rerun = async () => {
+    const base = asked ?? f; // a última busca feita, não o que está pela metade no formulário
+    const q = atTouched ? base : { ...base, at: isoToZonedInput(new Date().toISOString()) };
+    setF(q);
+    const e = await run(q, true);
+    if (e) throw new Error(e);
+  };
   const submit = (e: FormEvent) => {
     e.preventDefault();
     const q = atTouched ? f : { ...f, at: isoToZonedInput(new Date().toISOString()) };
@@ -100,8 +111,8 @@ export default function Nat() {
           </h1>
           <p>Por onde cada IP privado está saindo (IP público) e em qual equipamento. Para ofícios: IP público + porta + horário.</p>
         </div>
-        <button className="btn" onClick={status.reload} disabled={status.loading}>
-          <RefreshCw size={14} className={status.loading ? "spin" : ""} /> Atualizar
+        <button className="btn" onClick={() => runRefresh(() => Promise.all([status.refresh(), devices.refresh(), rerun()]), "NAT atualizado")}>
+          <RefreshCw size={14} /> Atualizar
         </button>
       </div>
 
@@ -133,8 +144,8 @@ export default function Nat() {
           <Field label="Porta pública">
             <input value={f.port} onChange={set("port")} placeholder="ex.: 26866" inputMode="numeric" />
           </Field>
-          <Field label={`Data e hora (${getTimezone()})`}>
-            <input type="datetime-local" step={1} value={f.at} onChange={(e) => (setAtTouched(true), set("at")(e))} />
+          <Field label={`Data e hora (${getTimezone()}, 24 h)`} plain>
+            <DateTime24 value={f.at} onChange={(v) => (setAtTouched(true), setF({ ...f, at: v }))} />
           </Field>
           <Field label="Margem">
             <select value={f.margin} onChange={set("margin")}>

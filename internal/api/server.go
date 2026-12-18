@@ -99,6 +99,7 @@ func (s *Server) Router() http.Handler {
 			r.Get("/auth/me", s.me)
 			r.Put("/auth/password", s.changeOwnPassword)
 			r.Get("/dashboard", s.dashboard)
+			r.Get("/dashboard/volume", s.dashboardVolume)
 			r.Get("/logs", s.logs)
 			r.Get("/logs/export", s.logsExport)
 			r.Get("/devices", s.listDevices)

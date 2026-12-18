@@ -386,3 +386,26 @@ th.sort:hover { color: var(--text); }
   :root { --sidebar-w: 184px; }
   .card { overflow-x: auto; }
 }
+
+/* «Atualizar»: spinner no meio da tela com o fundo borrado (mínimo 2 s, ver useRefresh) */
+.busy-overlay { position: fixed; inset: 0; z-index: 190; display: grid; place-items: center; background: #0006; backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); animation: fade .15s ease; }
+.busy-box { display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 22px 30px; border-radius: 12px; background: var(--panel); border: 1px solid var(--border); box-shadow: 0 12px 40px #0008; font-weight: 600; }
+@keyframes fade { from { opacity: 0; } to { opacity: 1; } }
+.bars.wide { gap: 2px; }
+
+/* data + hora 24 h */
+.dt24 { display: flex; gap: 6px; }
+.dt24 input[type="date"] { flex: 1 1 140px; min-width: 0; }
+.dt24 .dt24-time { flex: 0 0 92px; font-family: var(--mono, monospace); text-align: center; }
+.dt24 .dt24-time.invalid { border-color: var(--bad); }
+
+/* menu de múltipla escolha */
+.msel { position: relative; }
+.msel-btn { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px; font: inherit; padding: 6px 9px; background: var(--input, var(--panel)); color: var(--muted); border: 1px solid var(--border); border-radius: 7px; cursor: pointer; text-align: left; }
+.msel-btn.has { color: var(--text); border-color: var(--accent); }
+.msel-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.msel-pop { position: fixed; z-index: 250; min-width: 220px; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 10px 30px #0008; padding: 6px; }
+.msel-head { display: flex; justify-content: space-between; align-items: center; padding: 2px 4px 6px; border-bottom: 1px solid var(--border); margin-bottom: 4px; }
+.msel-list { max-height: 240px; overflow: auto; display: flex; flex-direction: column; }
+.msel-list .checkitem { padding: 4px 6px; border-radius: 5px; }
+.msel-list .checkitem:hover { background: var(--accent-dim); }

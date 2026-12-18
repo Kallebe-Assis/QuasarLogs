@@ -410,3 +410,55 @@ func SearchTerms(q string) (include, exclude []string) {
 	}
 	return
 }
+
+// Volume conta os logs por hora (últimas 24 h), dia (últimos 30 dias) ou mês (últimos 12 meses), no fuso loc.
+// Vem de log_stats_hourly, que segue a retenção dos logs: dias e meses mais antigos que ela saem zerados.
+func (s *Store) Volume(ctx context.Context, by string, loc *time.Location) ([]HourPoint, error) {
+	now := time.Now().In(loc)
+	var starts []time.Time
+	var format, sqlFmt string
+	switch by {
+	case "day":
+		d0 := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
+		for i := 29; i >= 0; i-- {
+			starts = append(starts, d0.AddDate(0, 0, -i))
+		}
+		format, sqlFmt = "2006-01-02", "YYYY-MM-DD"
+	case "month":
+		m0 := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, loc)
+		for i := 11; i >= 0; i-- {
+			starts = append(starts, m0.AddDate(0, -i, 0))
+		}
+		format, sqlFmt = "2006-01", "YYYY-MM"
+	default:
+		h0 := now.Truncate(time.Hour)
+		for i := 23; i >= 0; i-- {
+			starts = append(starts, h0.Add(-time.Duration(i)*time.Hour))
+		}
+		format, sqlFmt = "2006-01-02T15", `YYYY-MM-DD"T"HH24`
+	}
+	pts := make([]HourPoint, len(starts))
+	idx := map[string]*HourPoint{}
+	for i, t := range starts {
+		pts[i] = HourPoint{Hour: t.UTC()}
+		idx[t.Format(format)] = &pts[i]
+	}
+	rows, err := s.Pool.Query(ctx, `SELECT to_char(hour AT TIME ZONE $2, '`+sqlFmt+`') k, sum(count)::bigint,
+		COALESCE(sum(count) FILTER (WHERE severity <= 3), 0)::bigint
+		FROM log_stats_hourly WHERE hour >= $1 GROUP BY k`, starts[0].UTC(), loc.String())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var k string
+		var n, bad int64
+		if err := rows.Scan(&k, &n, &bad); err != nil {
+			return nil, err
+		}
+		if p := idx[k]; p != nil {
+			p.Count, p.Bad = n, bad
+		}
+	}
+	return pts, rows.Err()
+}

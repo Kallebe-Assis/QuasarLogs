@@ -344,6 +344,24 @@ migra_pastas_antigas() {
     rm -rf "$d"
     info "cópias antigas movidas para $BACKUPS"
   fi
-  rm -rf "$DATA/net-backup" "$DATA/port-backup" "$DATA/update" 2>/dev/null
+  rm -rf "$DATA/net-backup" "$DATA/port-backup" 2>/dev/null
+  # andamento de uma atualização pela interface: se ela está rodando AGORA (é ela que chamou este script), o
+  # registro vai para a pasta nova e a antiga vira um atalho para ela, para a tela continuar acompanhando e o
+  # resultado final cair no lugar certo. mv na mesma partição mantém o arquivo aberto: o registro segue crescendo.
+  d=$DATA/update
+  if [[ -d "$d" && ! -L "$d" ]]; then
+    # só migra se o registro antigo for o da atualização em curso (o helper novo já grava direto na pasta nova)
+    if systemctl is-active --quiet quasarlogs-update 2>/dev/null && [[ -f "$d/inicio" ]] \
+       && { [[ ! -e "$ROOTST/update/inicio" ]] || [[ "$d/inicio" -nt "$ROOTST/update/inicio" ]]; }; then
+      rm -rf "$ROOTST/update"; install -d -m 0755 -o root -g root "$ROOTST/update"
+      find "$d" -maxdepth 1 -type f \( -name inicio -o -name alvo -o -name saida.log \) -exec mv -f {} "$ROOTST/update/" \;
+      chown root:root "$ROOTST/update"/* 2>/dev/null; chmod 0644 "$ROOTST/update"/* 2>/dev/null
+      rm -rf "$d" && ln -s "$ROOTST/update" "$d"
+    else
+      rm -rf "$d"
+    fi
+  elif [[ -L "$d" ]] && ! systemctl is-active --quiet quasarlogs-update 2>/dev/null; then
+    rm -f "$d"
+  fi
   return 0
 }

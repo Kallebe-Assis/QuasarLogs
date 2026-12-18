@@ -40,6 +40,7 @@ import {
   useConfirm,
   useLoad,
   useMeta,
+  useRefresh,
   useToast,
 } from "../components/ui";
 import { UsersTab } from "./Users";
@@ -484,6 +485,7 @@ function Integration({
   setData,
 }: TabProps & { setData: (d: SettingsResponse) => void }) {
   const toast = useToast();
+  const runRefresh = useRefresh();
   const { ask, dialog } = useConfirm();
   const [f, setF] = useState<S["netquasar"]>(s.settings.netquasar);
   const [ips, setIps] = useState(
@@ -733,7 +735,7 @@ function Integration({
       <div className="card">
         <div className="row between">
           <h2>Últimos recebimentos</h2>
-          <button className="btn sm" onClick={deliveries.reload}>
+          <button className="btn sm" onClick={() => runRefresh(deliveries.refresh, "Recebimentos atualizados")} title="Atualizar">
             <RefreshCw size={13} />
           </button>
         </div>
@@ -1318,6 +1320,9 @@ const relLabel = (r: Release) =>
   `${r.version}${r.commit ? ` (${r.commit})` : ` (${r.tag})`}`;
 
 // Atualizações: procura versões novas nas Releases do GitHub e roda o atualizar.sh pelo helper.
+type Watch = { target: string; from: string; at: number };
+const WATCH_KEY = "ql_update_watch";
+
 function UpdateCard() {
   const toast = useToast();
   const { ask, dialog } = useConfirm();
@@ -1327,15 +1332,59 @@ function UpdateCard() {
   const [offline, setOffline] = useState(false); // serviço reiniciando durante a atualização
   const [showLog, setShowLog] = useState(false);
   const logRef = useRef<HTMLPreElement>(null);
+  const runRefresh = useRefresh();
+  // atualização sendo acompanhada por esta tela: sobrevive ao serviço reiniciar e a recarregar a página, e só
+  // termina quando o resultado aparece (ou a versão instalada muda), para nunca sumir sem dizer como acabou
+  const [watch, setWatch] = useState<Watch | null>(() => {
+    try {
+      return JSON.parse(sessionStorage.getItem(WATCH_KEY) || "null");
+    } catch {
+      return null;
+    }
+  });
+  const watchRef = useRef(watch);
+  const setWatching = (w: Watch | null) => {
+    watchRef.current = w;
+    setWatch(w);
+    if (w) sessionStorage.setItem(WATCH_KEY, JSON.stringify(w));
+    else sessionStorage.removeItem(WATCH_KEY);
+  };
 
   const load = async () => {
+    let s: UpdateState;
     try {
-      setSt(await api.get<UpdateState>("/system/update"));
-      setOffline(false);
-      setErr("");
+      s = await api.get<UpdateState>("/system/update");
     } catch (e: any) {
-      if (st?.run?.running) setOffline(true);
+      if (watchRef.current) setOffline(true); // reiniciando no meio da atualização: tenta de novo em 2 s
       else setErr(e.message);
+      return;
+    }
+    setSt(s);
+    setOffline(false);
+    setErr("");
+    const w = watchRef.current;
+    const run = s.run;
+    if (!w) {
+      if (run?.running) setWatching({ target: run.target || "", from: s.current.commit || s.current.version, at: Date.now() });
+      return;
+    }
+    if (run?.running) return;
+    const now = s.current.commit || s.current.version;
+    if (run?.finished) {
+      setWatching(null);
+      setShowLog(true);
+      if (run.exit_code === 0) toast("ok", `Atualização concluída: Quasar Logs ${s.current.version}${s.current.commit ? ` (${s.current.commit})` : ""}`);
+      else toast("err", "A atualização não foi concluída e a versão anterior foi mantida. Veja o registro.");
+    } else if (now !== w.from) {
+      setWatching(null);
+      toast("ok", `Atualização concluída: Quasar Logs ${s.current.version}${s.current.commit ? ` (${s.current.commit})` : ""}`);
+    } else if (!run) {
+      // o servidor diz que nada está rodando e não há resultado gravado: acabou sem trocar a versão
+      setWatching(null);
+      toast("err", `A atualização terminou sem trocar a versão (continua ${s.current.version}). Confira o registro em /var/log/quasarlogs.`);
+    } else if (Date.now() - w.at > 30 * 60_000) {
+      setWatching(null);
+      toast("err", "A atualização não informou o resultado em 30 minutos. Confira em Sistema e no registro.");
     }
   };
   useEffect(() => {
@@ -1343,7 +1392,7 @@ function UpdateCard() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const running = !!st?.run?.running;
+  const running = !!st?.run?.running || !!watch;
   // acompanha a atualização a cada 2 s (inclusive enquanto o serviço reinicia)
   useEffect(() => {
     if (!running) return;
@@ -1355,19 +1404,21 @@ function UpdateCard() {
     if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
   }, [st?.run?.output, showLog]);
 
-  const check = async () => {
-    setBusy("check");
-    try {
-      const s = await api.post<UpdateState>("/system/update/check");
-      setSt(s);
-      if (s.error) toast("err", s.error);
-      else if (s.up_to_date) toast("ok", "Você já está na versão mais nova");
-    } catch (e: any) {
-      toast("err", e.message);
-    } finally {
-      setBusy("");
-    }
-  };
+  const check = () =>
+    runRefresh(
+      async () => {
+        const s = await api.post<UpdateState>("/system/update/check");
+        setSt(s);
+        if (s.error) throw new Error(s.error);
+        return s;
+      },
+      (s) =>
+        s.up_to_date
+          ? "Você já está na versão mais nova"
+          : s.available.length > 0
+            ? `${s.available.length} versão(ões) nova(s) disponível(is)`
+            : "Lista de versões atualizada",
+    );
 
   const apply = async (r: Release) => {
     const msg = (
@@ -1392,10 +1443,11 @@ function UpdateCard() {
     if (!(await ask(msg))) return;
     setBusy("apply");
     try {
-      setSt(
-        await api.post<UpdateState>("/system/update/apply", { tag: r.tag }),
-      );
+      const s = await api.post<UpdateState>("/system/update/apply", { tag: r.tag });
+      setWatching({ target: relLabel(r), from: s.current.commit || s.current.version, at: Date.now() });
+      setSt(s);
       setShowLog(true);
+      toast("info", `Atualização para ${relLabel(r)} iniciada. Acompanhe o registro abaixo.`);
     } catch (e: any) {
       toast("err", e.message);
     } finally {
@@ -1416,7 +1468,7 @@ function UpdateCard() {
       <div className="card-head">
         <h2>Atualizações</h2>
         <button className="btn sm" onClick={check} disabled={!!busy || running}>
-          {busy === "check" ? <Spinner size={13} /> : <RefreshCw size={13} />}{" "}
+          <RefreshCw size={13} />{" "}
           Verificar agora
         </button>
       </div>
@@ -1440,7 +1492,7 @@ function UpdateCard() {
 
       {running && (
         <Alert kind="warn">
-          <Spinner size={13} /> <b>Atualizando para {run?.target}…</b>{" "}
+          <Spinner size={13} /> <b>{run?.target || watch?.target ? `Atualizando para ${run?.target || watch?.target}…` : "Atualização em andamento…"}</b>{" "}
           {offline
             ? "O serviço está reiniciando; esta tela volta sozinha em instantes."
             : "Acompanhe abaixo. Não precisa ficar nesta tela."}
@@ -1513,7 +1565,7 @@ function UpdateCard() {
         </div>
       )}
 
-      {run && (
+      {(run || running) && (
         <>
           <button className="linkbtn" onClick={() => setShowLog(!showLog)}>
             {showLog || running ? "Esconder" : "Ver"} registro da{" "}
@@ -1521,7 +1573,7 @@ function UpdateCard() {
           </button>
           {(showLog || running) && (
             <pre ref={logRef} className="update-log">
-              {run.output || "Iniciando…"}
+              {run?.output || (offline ? "O serviço está reiniciando…" : "Iniciando…")}
             </pre>
           )}
         </>
@@ -1541,36 +1593,25 @@ function UpdateCard() {
 
 // Licença da Central NQ (check-in a cada 5 min; ver internal/license).
 function LicenseCard() {
-  const toast = useToast();
   const { data, reload } = useLoad(() =>
     api.get<LicenseStatus>("/license/status"),
   );
-  const [busy, setBusy] = useState(false);
-  const check = async () => {
-    setBusy(true);
-    try {
+  const runRefresh = useRefresh();
+  const check = () =>
+    runRefresh(async () => {
       const s = await api.post<LicenseStatus>("/license/refresh");
-      toast(
-        s.allowed ? "ok" : "err",
-        s.allowed
-          ? "Licença confirmada na Central NQ"
-          : s.reason || "Licença bloqueada",
-      );
       reload();
-    } catch (e: any) {
-      toast("err", e.message);
-    } finally {
-      setBusy(false);
-    }
-  };
+      if (!s.allowed) throw new Error(s.reason || "licença bloqueada");
+      return s;
+    }, "Licença confirmada na Central NQ");
   if (!data) return null;
   return (
     <div className="card">
       <div className="row between">
         <h2>Licença (Central NQ)</h2>
         {data.enabled && (
-          <button className="btn sm" onClick={check} disabled={busy}>
-            {busy ? <Spinner size={13} /> : <RefreshCw size={13} />} Verificar
+          <button className="btn sm" onClick={check}>
+            <RefreshCw size={13} /> Verificar
             agora
           </button>
         )}
@@ -1639,7 +1680,8 @@ function LicenseCard() {
 
 function SystemTab() {
   const toast = useToast();
-  const { data, reload } = useLoad(() => api.get<any>("/system"));
+  const { data, reload, refresh } = useLoad(() => api.get<any>("/system"));
+  const runRefresh = useRefresh();
   const [aq, setAq] = useState("");
   const [aqDeb, setAqDeb] = useState("");
   const [ag, setAg] = useState("");
@@ -1682,7 +1724,7 @@ function SystemTab() {
         <div className="card">
           <div className="row between">
             <h2>Serviços</h2>
-            <button className="btn sm" onClick={reload}>
+            <button className="btn sm" onClick={() => runRefresh(refresh, "Situação dos serviços atualizada")} title="Atualizar">
               <RefreshCw size={13} />
             </button>
           </div>

@@ -41,7 +41,7 @@ licenciado pela **Central NQ**. Foi feito para rodar num contêiner **LXC Debian
 - **CGNAT**: junta os logs de NAT por conexão (Hillstone NAT444 e Traffic NAT) em linhas por cliente, ocupando uma
   fração do espaço, e mostra **equipamento → IP privado → IP público** de saída. A busca por IP público + porta +
   horário continua exata. Exporta CSV para anexar à resposta de ofício.
-- **Painel**: equipamentos enviando agora, silenciosos (pararam de mandar), logs em 24 h, erros, volume por hora,
+- **Dashboard**: equipamentos enviando agora, silenciosos (pararam de mandar), logs em 24 h, erros, volume por hora, dia ou mês,
   severidades, uso de disco.
 - **Retenção por dias** e **proteção de disco**: apaga dias inteiros antigos (rápido, sem inchar o banco) e, se o
   disco passar do limite, apaga os mais antigos antes do prazo.
@@ -102,11 +102,15 @@ navegador  ──HTTP :7070─────────────────�
 
 | Tela | O que tem |
 |---|---|
-| **Painel** | Equipamentos enviando agora / silenciosos / que nunca enviaram, logs e erros em 24 h, volume por hora (gráfico), severidades e disco. Atualiza a cada 15 s. |
-| **Logs** | Pesquisa (atalho `/`), período, botão **Filtros**, que abre o modal de filtros detalhados, etiquetas removíveis com os filtros aplicados, contagem «na página / total», paginação (início, anterior, atualizar, próxima, fim) com 50/100/200/500 por página, **ao vivo** (busca o que chegou a cada 3 s) e exportação CSV/TXT da mesma janela da tela. Clicar num log abre os detalhes, com atalhos («só este equipamento», «só este programa», «só esta severidade», copiar). |
+| **Dashboard** | Equipamentos enviando agora / silenciosos / que nunca enviaram, logs e erros em 24 h, gráfico de volume **por hora (24 h), dia (30 dias) ou mês (12 meses)** no fuso configurado, severidades e disco. Atualiza a cada 15 s. |
+| **Logs** | Pesquisa (atalho `/`), período, botão **Filtros**, que abre o modal de filtros detalhados (tipo de equipamento e facility em menus de múltipla escolha; datas com hora em 24 h), etiquetas removíveis com os filtros aplicados, contagem «na página / total», paginação (início, anterior, atualizar, próxima, fim) com 50/100/200/500 por página, **ao vivo** (busca o que chegou a cada 3 s) e exportação CSV/TXT da mesma janela da tela. Clicar num log abre os detalhes, com atalhos («só este equipamento», «só este programa», «só esta severidade», copiar). |
 | **NAT (CGNAT)** | Ao abrir, mostra o que saiu nos últimos 15 minutos. Filtros: equipamento, IP privado (ou rede), IP público, porta pública, data/hora e margem. Resultado: **equipamento, IP privado → IP público** e período; clicando numa linha, abrem os intervalos com as portas e os protocolos. CSV detalhado. Abaixo: armazenamento e configuração do NAT. |
 | **Equipamentos** | Autorizados (cadastro manual ou vindo do NetQuasar, IPs extras, tipo, último log, silenciosos) e **Desconhecidos** (aprovar / ignorar). |
 | **Configurações** (só administradores) | Geral, Coleta (Syslog), Retenção, Integração NetQuasar, **Como configurar o equipamento** (comandos de exemplo com o IP e a porta certos), Rede, Usuários e Sistema (serviços, ingestão, licença, **atualizações**, auditoria). |
+
+Todo botão **Atualizar** (o do topo das telas, o dos cards de Serviços, Licença, Atualizações e Recebimentos) mostra
+um spinner no meio da tela com o fundo borrado por pelo menos 2 segundos e, no fim, um aviso no canto dizendo se deu
+certo ou o que falhou.
 
 Perfis: **Administrador** (tudo) e **Operador** (consulta logs, NAT e equipamentos). Ninguém pode mudar o próprio
 perfil nem se desativar, e sempre sobra pelo menos um administrador ativo.
@@ -124,8 +128,8 @@ perfil nem se desativar, e sempre sobra pelo menos um administrador ativo.
 ### Passos (no contêiner, como root)
 
 ```bash
-tar -xzf quasarlogs-0.2.0-linux-amd64.tar.gz
-cd quasarlogs-0.2.0-linux-amd64
+tar -xzf quasarlogs-0.2.9-linux-amd64.tar.gz
+cd quasarlogs-0.2.9-linux-amd64
 bash instalar.sh                 # interface na porta 7070  (ou: bash instalar.sh --porta 8080)
 ```
 
@@ -144,7 +148,9 @@ pela interface), a licença e as demais linhas `QL_` do arquivo de configuraçã
 ### Pela Central NQ (tela Projetos)
 
 A cada push na `main`, o GitHub Actions (`.github/workflows/pacote.yml`) gera o pacote e o anexa à Release
-`build-<commit>` (as tags `v*` viram releases normais; ficam as 10 builds mais recentes). Na Central, cada commit é
+`build-<commit>` (as tags `v*` viram releases normais; ficam as 10 builds mais recentes). **Cada commit é uma versão
+nova**: o arquivo `VERSION` guarda só `MAIOR.MENOR` (ex.: `0.2`) e o último número é a quantidade de commits
+(`0.2.9`, `0.2.10`, ...), então a lista de atualizações sempre mostra números crescentes. Na Central, cada commit é
 uma versão: Instalar/Atualizar baixa o pacote daquele commit e roda `instalar.sh` / `atualizar.sh` de dentro dele.
 O `nq-project.json` descreve isso à Central (pacote `*linux-amd64.tar.gz`, scripts, pasta `/opt/quasarlogs`, porta
 7070). Pela Central os scripts não perguntam nada: a porta da primeira instalação vem do cadastro do servidor
@@ -223,7 +229,7 @@ logs.
 ```bash
 bash /opt/quasarlogs/verificar.sh                                       # saúde completa (só lê; código 0 = sem erro)
 bash /opt/quasarlogs/verificar.sh --rapido                              # sem o envio do syslog de teste
-bash /opt/quasarlogs/atualizar.sh quasarlogs-0.2.0-linux-amd64.tar.gz   # ou uma URL do pacote
+bash /opt/quasarlogs/atualizar.sh quasarlogs-0.2.9-linux-amd64.tar.gz   # ou uma URL do pacote
 bash /opt/quasarlogs/atualizar.sh --reverter                            # volta manualmente para a versão anterior
 bash /opt/quasarlogs/desinstalar.sh                                     # pergunta: simples ou completa
 ```
@@ -231,7 +237,9 @@ bash /opt/quasarlogs/desinstalar.sh                                     # pergun
 **Pela interface:** *Configurações > Sistema > Atualizações* lista as versões publicadas no GitHub mais novas que a
 instalada, e o menu mostra «Atualização disponível» aos administradores. Procura sozinho a cada 12 horas (ou no botão
 «Verificar agora»). «Atualizar» roda o mesmo `atualizar.sh` numa unidade própria do systemd (`quasarlogs-update`),
-com cópias de segurança, verificações e volta automática; a tela acompanha o registro até o fim. Só aceita pacotes do
+com cópias de segurança, verificações e volta automática. A tela acompanha o registro até o fim, mesmo enquanto o
+serviço reinicia ou se você recarregar a página (o estado vem do próprio systemd); enquanto roda, os botões de
+atualizar somem; no fim aparece o resultado (concluída ou não concluída, com o registro) e um aviso no canto. Só aceita pacotes do
 repositório configurado (`QL_UPDATE_REPO`, padrão `Kallebe-Assis/QuasarLogs`) e precisa de acesso a
 `api.github.com` e `github.com`. Sem internet, atualize copiando o pacote e rodando o `atualizar.sh`.
 

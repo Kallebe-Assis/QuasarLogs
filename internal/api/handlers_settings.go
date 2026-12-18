@@ -78,7 +78,7 @@ func (s *Server) putGeneral(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if _, err := time.LoadLocation(in.Timezone); err != nil || in.Timezone == "" {
+	if _, err := time.LoadLocation(in.Timezone); err != nil || in.Timezone == "" || in.Timezone == "Local" {
 		writeErr(w, 400, "fuso horário inválido (ex.: America/Sao_Paulo)")
 		return
 	}

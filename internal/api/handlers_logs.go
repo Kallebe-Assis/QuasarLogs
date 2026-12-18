@@ -15,6 +15,24 @@ import (
 
 var severityNames = []string{"emerg", "alert", "crit", "err", "warning", "notice", "info", "debug"}
 
+// dashboardVolume: gráfico de volume por hora (24 h), dia (30 dias) ou mês (12 meses), no fuso configurado.
+func (s *Server) dashboardVolume(w http.ResponseWriter, r *http.Request) {
+	by := r.URL.Query().Get("by")
+	if by != "day" && by != "month" {
+		by = "hour"
+	}
+	loc, err := time.LoadLocation(s.Settings.Get().General.Timezone)
+	if err != nil || loc.String() == "Local" { // "Local" o PostgreSQL não entende
+		loc = time.UTC
+	}
+	pts, err := s.Store.Volume(r.Context(), by, loc)
+	if err != nil {
+		serverErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"by": by, "points": pts})
+}
+
 func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
 	g := s.Settings.Get().General
 	d, err := s.Store.Dashboard(r.Context(), g.SilentAfterHours)

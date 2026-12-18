@@ -1,23 +1,41 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { Activity, AlertTriangle, Database, HardDrive, Radio, RefreshCw, ShieldAlert } from "lucide-react";
-import { api, DashboardData, fmtBytes, fmtHour, fmtNumber, SEVERITIES } from "../api";
-import { Alert, Loading, useLoad } from "../components/ui";
+import { api, DashboardData, fmtBucket, fmtBytes, fmtNumber, SEVERITIES } from "../api";
+import { Alert, Loading, useLoad, useRefresh } from "../components/ui";
+
+type Bucket = "hour" | "day" | "month";
+type VolumePoint = { hour: string; count: number; bad: number };
+const BUCKETS: { v: Bucket; label: string; title: string; hint: string }[] = [
+  { v: "hour", label: "Hora", title: "Volume por hora", hint: "últimas 24 horas" },
+  { v: "day", label: "Dia", title: "Volume por dia", hint: "últimos 30 dias" },
+  { v: "month", label: "Mês", title: "Volume por mês", hint: "últimos 12 meses (até onde a retenção guarda)" },
+];
 
 const SEV_COLORS = ["#ff7b72", "#ff7b72", "#ff7b72", "#f85149", "#d29922", "#58a6ff", "#8b949e", "#484f58"];
 
 export default function Dashboard() {
-  const { data, error, loading, reload } = useLoad(() => api.get<DashboardData>("/dashboard"));
+  const { data, error, reload, refresh } = useLoad(() => api.get<DashboardData>("/dashboard"));
+  const [by, setBy] = useState<Bucket>(() => (localStorage.getItem("ql_volume_by") as Bucket) || "hour");
+  const vol = useLoad(() => api.get<{ by: Bucket; points: VolumePoint[] }>(`/dashboard/volume?by=${by}`), [by]);
+  const runRefresh = useRefresh();
 
   useEffect(() => {
-    const t = setInterval(reload, 15000);
+    const t = setInterval(() => (reload(), vol.reload()), 15000);
     return () => clearInterval(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [by]);
+  const pick = (b: Bucket) => {
+    setBy(b);
+    localStorage.setItem("ql_volume_by", b);
+  };
 
   if (!data) return <div className="page">{error ? <Alert kind="bad">{error}</Alert> : <Loading />}</div>;
   const s = data.summary;
-  const max = Math.max(1, ...s.hourly.map((h) => h.count));
+  const bk = BUCKETS.find((x) => x.v === by)!;
+  const pts = vol.data?.by === by ? vol.data.points : [];
+  const max = Math.max(1, ...pts.map((h) => h.count));
+  const mid = Math.floor(pts.length / 2);
   const sevTotal = Math.max(1, s.by_severity.reduce((a, b) => a + b, 0));
   const bad = s.by_severity.slice(0, 4).reduce((a, b) => a + b, 0);
   const diskCls = data.disk.percent >= 90 ? "bad" : data.disk.percent >= 75 ? "warn" : "";
@@ -26,11 +44,11 @@ export default function Dashboard() {
     <div className="page">
       <div className="page-head">
         <div>
-          <h1>Painel</h1>
+          <h1>Dashboard</h1>
           <p>Últimas 24 horas · atualiza a cada 15 s</p>
         </div>
-        <button className="btn" onClick={reload} disabled={loading}>
-          <RefreshCw size={15} className={loading ? "spin" : ""} /> Atualizar
+        <button className="btn" onClick={() => runRefresh(() => Promise.all([refresh(), vol.refresh()]), "Dashboard atualizado")}>
+          <RefreshCw size={15} /> Atualizar
         </button>
       </div>
 
@@ -101,10 +119,23 @@ export default function Dashboard() {
 
       <div className="grid two mt">
         <div className="card">
-          <h2>Volume por hora</h2>
-          <div className="bars">
-            {s.hourly.map((h) => (
-              <div className="b" key={h.hour} title={`${fmtHour(h.hour)} — ${fmtNumber(h.count)} logs (${fmtNumber(h.bad)} erros)`}>
+          <div className="row between">
+            <h2>
+              {bk.title} <span className="hint">· {bk.hint}</span>
+            </h2>
+            <div className="seg" role="group" aria-label="Agrupar o volume por">
+              {BUCKETS.map((b) => (
+                <button key={b.v} type="button" className={by === b.v ? "on" : ""} onClick={() => pick(b.v)}>
+                  {b.label}
+                </button>
+              ))}
+            </div>
+          </div>
+          {!vol.data && !vol.error && <Loading />}
+          {vol.error && <Alert kind="bad">{vol.error}</Alert>}
+          <div className={`bars ${by !== "hour" ? "wide" : ""}`}>
+            {pts.map((h) => (
+              <div className="b" key={h.hour} title={`${fmtBucket(h.hour, by)} — ${fmtNumber(h.count)} logs (${fmtNumber(h.bad)} erros)`}>
                 <div className="tot" style={{ height: `${(h.count / max) * 100}%`, minHeight: h.count ? 2 : 0 }}>
                   <div className="bad" style={{ height: `${h.count ? (h.bad / h.count) * 100 : 0}%` }} />
                 </div>
@@ -112,9 +143,9 @@ export default function Dashboard() {
             ))}
           </div>
           <div className="bars-x">
-            <span>{s.hourly[0] && fmtHour(s.hourly[0].hour)}</span>
-            <span>{s.hourly[12] && fmtHour(s.hourly[12].hour)}</span>
-            <span>{s.hourly[23] && fmtHour(s.hourly[23].hour)}</span>
+            <span>{pts[0] && fmtBucket(pts[0].hour, by)}</span>
+            <span>{pts[mid] && fmtBucket(pts[mid].hour, by)}</span>
+            <span>{pts.length > 0 && fmtBucket(pts[pts.length - 1].hour, by)}</span>
           </div>
         </div>
         <div className="card">

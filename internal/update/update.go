@@ -16,6 +16,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -264,10 +265,33 @@ func (c *Checker) Find(tag string) (*Release, bool) {
 
 var ansiRe = regexp.MustCompile(`\x1b\[[0-9;]*[A-Za-z]`)
 
+// unitActive diz se a unidade da atualização (quasarlogs-update) ainda está rodando. É a fonte mais confiável:
+// os arquivos de andamento podem ter ficado em outra pasta (versão antiga do helper) ou ainda nem existir.
+// O resultado vale por 2 s (a tela consulta a cada 2 s e o menu pergunta a cada página).
+var unitActive = func() bool {
+	unitMu.Lock()
+	defer unitMu.Unlock()
+	if time.Since(unitAt) > 2*time.Second {
+		unitVal = exec.Command("systemctl", "is-active", "--quiet", "quasarlogs-update").Run() == nil
+		unitAt = time.Now()
+	}
+	return unitVal
+}
+
+var (
+	unitMu  sync.Mutex
+	unitAt  time.Time
+	unitVal bool
+)
+
 // ReadRun lê o andamento da última atualização (arquivos gravados pelo helper em RunDir).
 func (c *Checker) ReadRun() *Run {
+	active := unitActive()
 	started, err := os.ReadFile(filepath.Join(c.RunDir, "inicio"))
 	if err != nil {
+		if active {
+			return &Run{Running: true, Output: "A atualização está em andamento, mas o registro dela ficou na pasta da versão anterior.\nAguarde: o resultado aparece aqui quando ela terminar.\n"}
+		}
 		return nil
 	}
 	r := &Run{}
@@ -286,6 +310,9 @@ func (c *Checker) ReadRun() *Run {
 	// some com a unidade sem gravar resultado (máquina reiniciou no meio): depois de 30 min, dá como encerrada
 	if r.Running && r.StartedAt != nil && time.Since(*r.StartedAt) > 30*time.Minute {
 		r.Running = false
+	}
+	if active { // ainda rodando: o resultado gravado é de uma execução anterior
+		r.Running, r.Finished, r.ExitCode = true, false, nil
 	}
 	if b, err := os.ReadFile(filepath.Join(c.RunDir, "saida.log")); err == nil {
 		if len(b) > 64<<10 {

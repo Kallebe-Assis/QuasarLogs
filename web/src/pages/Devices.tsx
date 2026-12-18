@@ -18,6 +18,7 @@ import {
   useLoad,
   useMeta,
   useSort,
+  useRefresh,
   useToast,
 } from "../components/ui";
 
@@ -66,7 +67,8 @@ function Authorized() {
   const isAdmin = useIsAdmin();
   const toast = useToast();
   const { ask, dialog } = useConfirm();
-  const { data, error, loading, reload } = useLoad(() => api.get<Device[]>("/devices"));
+  const { data, error, reload, refresh } = useLoad(() => api.get<Device[]>("/devices"));
+  const runRefresh = useRefresh();
   const [params, setParams] = useSearchParams();
   const q = params.get("q") ?? "";
   const fStatus = params.get("status") ?? "";
@@ -165,8 +167,8 @@ function Authorized() {
           ))}
         </div>
         <div className="btn-row">
-          <button className="btn" onClick={reload} disabled={loading}>
-            <RefreshCw size={14} className={loading ? "spin" : ""} />
+          <button className="btn" onClick={() => runRefresh(refresh, "Lista de equipamentos atualizada")} title="Atualizar">
+            <RefreshCw size={14} />
           </button>
           {isAdmin && (
             <button className="btn primary" onClick={() => setEdit({ form: { ...emptyForm } })}>
@@ -364,7 +366,8 @@ function DeviceModal(props: { id?: number; initial: Form; approve?: boolean; net
 function Unknown() {
   const isAdmin = useIsAdmin();
   const toast = useToast();
-  const { data, error, loading, reload } = useLoad(() => api.get<UnknownSource[]>("/devices/unknown"));
+  const { data, error, reload, refresh } = useLoad(() => api.get<UnknownSource[]>("/devices/unknown"));
+  const runRefresh = useRefresh();
   const [approve, setApprove] = useState<UnknownSource | null>(null);
   const [q, setQ] = useState("");
   const filtered = useMemo(() => (data ?? []).filter((u) => matchText(q, u.ip, u.last_hostname, u.last_message)), [data, q]);
@@ -392,8 +395,8 @@ function Unknown() {
     <>
       <div className="row between" style={{ marginBottom: 12 }}>
         <span className="hint">IPs que enviaram syslog mas não estão autorizados. Os logs deles foram descartados.</span>
-        <button className="btn" onClick={reload} disabled={loading}>
-          <RefreshCw size={14} className={loading ? "spin" : ""} /> Atualizar
+        <button className="btn" onClick={() => runRefresh(refresh, "Lista de desconhecidos atualizada")}>
+          <RefreshCw size={14} /> Atualizar
         </button>
       </div>
       <SearchBar value={q} onChange={setQ} placeholder="Pesquisar IP, hostname ou mensagem..." shown={sorted.length} total={data?.length ?? 0} />

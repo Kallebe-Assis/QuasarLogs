@@ -275,6 +275,17 @@ export function fmtDateTime(iso: string | null | undefined, withSeconds = true):
   }
 }
 
+// rótulo de um ponto do gráfico de volume: hora "14:00", dia "18/12" ou mês "dez/26"
+export function fmtBucket(iso: string, by: "hour" | "day" | "month"): string {
+  if (by === "hour") return fmtHour(iso);
+  try {
+    const o: Intl.DateTimeFormatOptions = by === "day" ? { timeZone: tz, day: "2-digit", month: "2-digit" } : { timeZone: tz, month: "short", year: "2-digit" };
+    return new Date(iso).toLocaleDateString("pt-BR", o).replace(". de ", "/").replace(" de ", "/").replace(".", "");
+  } catch {
+    return iso.slice(0, by === "day" ? 10 : 7);
+  }
+}
+
 export function fmtHour(iso: string): string {
   try {
     return new Date(iso).toLocaleTimeString("pt-BR", { timeZone: tz, hour: "2-digit", minute: "2-digit" });

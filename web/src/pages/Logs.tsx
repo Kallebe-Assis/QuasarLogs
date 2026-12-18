@@ -2,7 +2,7 @@ import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Copy, Download, Filter, HelpCircle, Pause, Play, RefreshCw, Search, SlidersHorizontal, X } from "lucide-react";
 import { api, Device, fmtDateTime, fmtNumber, isoToZonedInput, KINDS, copyText, LogEntry, matchText, SEVERITIES, zonedInputToISO } from "../api";
-import { Alert, Field, Highlight, LoadBar, Loading, Modal, SevBadge, Spinner, useLoad, useToast } from "../components/ui";
+import { Alert, DateTime24, Field, Highlight, LoadBar, Loading, Modal, MultiSelect, SevBadge, Spinner, useLoad, useRefresh, useToast } from "../components/ui";
 
 const PERIODS = [
   { v: "15m", label: "Últimos 15 min", ms: 15 * 60e3 },
@@ -257,14 +257,21 @@ export default function Logs() {
       setCapped(t.capped);
     } catch (e: any) {
       if (id === reqId.current) setErr(e.message);
+      return e.message as string; // o «Atualizar» mostra o erro no aviso
     } finally {
       if (id === reqId.current) setBusy(false);
     }
+    return "";
   };
 
   const search = (flt = f) => load(flt, { fromEnd: false, idx: 0 }, true);
   const goTo = (p: Pos) => load(applied, p, false);
-  const refresh = () => load(applied, pos, true);
+  const runRefresh = useRefresh();
+  const refresh = () =>
+    runRefresh(async () => {
+      const e = await load(applied, pos, true);
+      if (e) throw new Error(e);
+    }, "Logs atualizados");
   const changeSize = (n: number) => {
     localStorage.setItem("ql-logs-page-size", String(n));
     setPageSize(n);
@@ -436,7 +443,7 @@ export default function Logs() {
             <ChevronLeft size={16} />
           </button>
           <button className="icon-btn subtle" onClick={refresh} disabled={lock} title="Atualizar (busca de novo e recalcula o total)">
-            <RefreshCw size={13} className={busy ? "spin" : ""} />
+            <RefreshCw size={13} />
           </button>
           <button className="icon-btn" onClick={() => goTo(nextPos)} disabled={lock || atEnd} title="Próxima página (mais antigos)">
             <ChevronRight size={16} />
@@ -519,11 +526,11 @@ export default function Logs() {
 
         {f.period === "custom" && (
           <div className="filters mt">
-            <Field label="De">
-              <input type="datetime-local" step={1} value={f.from} onChange={set("from")} />
+            <Field label="De" plain>
+              <DateTime24 value={f.from} onChange={(v) => setF({ ...f, from: v })} />
             </Field>
-            <Field label="Até">
-              <input type="datetime-local" step={1} value={f.to} onChange={set("to")} />
+            <Field label="Até" plain>
+              <DateTime24 value={f.to} onChange={(v) => setF({ ...f, to: v })} />
             </Field>
           </div>
         )}
@@ -718,7 +725,7 @@ function FilterModal(props: { initial: Filters; devices: Device[]; onClose: () =
   return (
     <Modal
       title="Filtros dos logs"
-      width={1040}
+      width={1248}
       onClose={props.onClose}
       footer={
         <>
@@ -761,11 +768,11 @@ function FilterModal(props: { initial: Filters; devices: Device[]; onClose: () =
           </div>
           {d.period === "custom" && (
             <div className="frow mt">
-              <Field label="De">
-                <input type="datetime-local" step={1} value={d.from} onChange={txt("from")} />
+              <Field label="De" plain>
+                <DateTime24 value={d.from} onChange={(v) => upd({ from: v })} />
               </Field>
-              <Field label="Até">
-                <input type="datetime-local" step={1} value={d.to} onChange={txt("to")} />
+              <Field label="Até" plain>
+                <DateTime24 value={d.to} onChange={(v) => upd({ to: v })} />
               </Field>
             </div>
           )}
@@ -808,13 +815,12 @@ function FilterModal(props: { initial: Filters; devices: Device[]; onClose: () =
               )}
             </div>
             <h5>Tipo de equipamento</h5>
-            <div className="pills">
-              {Object.entries(KINDS).map(([k, v]) => (
-                <button type="button" key={k} className={`pill ${kinds.has(k) ? "on" : ""}`} onClick={() => upd({ kind: toggle(kinds, k) })}>
-                  {v}
-                </button>
-              ))}
-            </div>
+            <MultiSelect
+              options={Object.entries(KINDS).map(([value, label]) => ({ value, label }))}
+              selected={kinds}
+              onChange={(n) => upd({ kind: [...n].join(",") })}
+              placeholder="Todos os tipos"
+            />
             <h5>Origem</h5>
             <div className="frow">
               <Field label="IP ou rede de origem">
@@ -851,13 +857,12 @@ function FilterModal(props: { initial: Filters; devices: Device[]; onClose: () =
             <p className="hint">Nenhuma marcada = todas.</p>
 
             <h5>Facility</h5>
-            <div className="pills small">
-              {usedFacs.map(({ name, n }) => (
-                <button type="button" key={n} className={`pill ${facs.has(String(n)) ? "on" : ""}`} onClick={() => upd({ facility: toggle(facs, String(n)) })} title={`facility ${n}`}>
-                  {name}
-                </button>
-              ))}
-            </div>
+            <MultiSelect
+              options={usedFacs.map(({ name, n }) => ({ value: String(n), label: name, hint: String(n) }))}
+              selected={facs}
+              onChange={(n) => upd({ facility: [...n].sort((a, b) => +a - +b).join(",") })}
+              placeholder="Todas as facilities"
+            />
           </section>
         </div>
 
