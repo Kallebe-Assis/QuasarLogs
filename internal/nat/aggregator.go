@@ -28,7 +28,7 @@ const (
 const (
 	maxPortsPerGroup = 4096    // grupo com mais portas que isso é gravado antes do fim da janela
 	maxOpenGroups    = 400_000 // limite de memória: grupos abertos ao mesmo tempo
-	maxPendingRows   = 1_000_000
+	maxPendingRows   = 300_000 // ~75 MB: com o banco fora, mais que isso ameaça a memória do contêiner (2 GB com o PostgreSQL)
 	tick             = 5 * time.Second
 	copyChunk        = 5000
 )
@@ -96,6 +96,7 @@ type Aggregator struct {
 
 	pmu     sync.Mutex
 	pending []Row
+	trimmed uint64 // linhas já tiradas do começo de pending pelo limite (o write usa para não errar a conta)
 
 	received, rowsStored, eventsStored, ignored, discarded, lost atomic.Int64
 
@@ -272,7 +273,8 @@ func (a *Aggregator) enqueue(rows []Row) {
 		for _, r := range a.pending[:over] {
 			lost += r.Hits
 		}
-		a.pending = append([]Row(nil), a.pending[over:]...)
+		a.pending = a.pending[over:] // sem copiar tudo: o próximo append que crescer o vetor solta o começo
+		a.trimmed += uint64(over)
 		a.lost.Add(int64(lost))
 		log.Printf("nat: banco sem gravar há muito tempo; descartei %d grupos antigos (%d logs)", over, lost)
 	}
@@ -321,6 +323,7 @@ func (a *Aggregator) write(ctx context.Context) error {
 			n = copyChunk
 		}
 		chunk := append([]Row(nil), a.pending[:n]...)
+		t0 := a.trimmed
 		a.pmu.Unlock()
 		if n == 0 {
 			return nil
@@ -347,7 +350,12 @@ func (a *Aggregator) write(ctx context.Context) error {
 		a.rowsStored.Add(int64(len(chunk)))
 		a.eventsStored.Add(int64(ev))
 		a.pmu.Lock()
-		a.pending = a.pending[n:]
+		// se o limite cortou o começo enquanto gravávamos, parte do lote já saiu de pending: só tira o resto
+		gone := int(a.trimmed - t0)
+		if gone > n {
+			gone = n
+		}
+		a.pending = a.pending[n-gone:]
 		if len(a.pending) == 0 {
 			a.pending = nil
 		}

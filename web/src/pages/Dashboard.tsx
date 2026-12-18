@@ -144,7 +144,7 @@ export default function Dashboard() {
         </div>
         {s.top.length === 0 ? (
           <div className="empty">
-            Nenhum log recebido ainda. Aponte o syslog dos equipamentos para este servidor (porta 514) e cadastre-os em{" "}
+            Nenhum log recebido ainda. Aponte o syslog dos equipamentos para este servidor (porta configurada em Coleta, padrão 514) e cadastre-os em{" "}
             <Link to="/equipamentos">Equipamentos</Link>.
           </div>
         ) : (

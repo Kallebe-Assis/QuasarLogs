@@ -151,6 +151,9 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u, err := s.Store.UserByUsername(r.Context(), strings.TrimSpace(in.Username))
+	if err != nil {
+		store.DummyPasswordCheck(in.Password) // mesmo tempo de resposta com usuário inexistente (não revela quem existe)
+	}
 	if err != nil || !u.Active || !u.CheckPassword(in.Password) {
 		s.tooManyAttempts(ip, true)
 		s.Store.Audit(r.Context(), nil, in.Username, "login.falhou", nil, ip)
@@ -282,6 +285,10 @@ func (s *Server) updateUser(w http.ResponseWriter, r *http.Request) {
 	target, err := s.Store.UserByID(r.Context(), pathID(r))
 	if err != nil {
 		storeErr(w, err)
+		return
+	}
+	if me := userFrom(r); me != nil && me.ID == target.ID && (in.Role != target.Role || !in.Active) {
+		writeErr(w, 400, "você não pode mudar o perfil nem desativar a sua própria conta (peça a outro administrador)")
 		return
 	}
 	if msg := s.guardLastAdmin(r, target, in.Role, in.Active); msg != "" {

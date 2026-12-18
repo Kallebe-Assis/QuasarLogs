@@ -9,6 +9,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"net"
 	"net/netip"
@@ -88,6 +89,7 @@ type Stats struct {
 }
 
 type Ingester struct {
+	reloadMu  sync.Mutex // recargas da whitelist em fila: uma leitura antiga nunca sobrescreve uma mais nova
 	pool      *pgxpool.Pool
 	addr      string
 	spoolPath string      // pendências gravadas em disco quando o banco está fora no desligamento
@@ -136,6 +138,11 @@ func (in *Ingester) SetNat(a *nat.Aggregator) { in.nat = a }
 
 // ReloadWhitelist relê do banco os equipamentos ativos.
 func (in *Ingester) ReloadWhitelist(ctx context.Context) error {
+	in.reloadMu.Lock()
+	defer in.reloadMu.Unlock()
+	// o pedido HTTP que mandou recarregar pode terminar antes: a recarga não pode ser cancelada no meio
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
 	// IPs extras primeiro: se o mesmo IP for o principal de outro equipamento, o principal vale.
 	rows, err := in.pool.Query(ctx, `SELECT x.device_id, x.ip, 0 AS pri FROM device_ips x JOIN devices d ON d.id = x.device_id WHERE d.enabled
 		UNION ALL SELECT id, ip, 1 FROM devices WHERE enabled ORDER BY pri`)
@@ -271,6 +278,9 @@ func (in *Ingester) handle(ctx context.Context, c net.Conn) {
 		}
 		in.accept(w)
 	}
+	if err := sc.Err(); err != nil && ctx.Err() == nil && !errors.Is(err, os.ErrDeadlineExceeded) {
+		log.Printf("ingest: conexão do rsyslog encerrada: %v", err)
+	}
 }
 
 func (in *Ingester) accept(w wire) {
@@ -388,7 +398,8 @@ func (in *Ingester) flush(batch []record) {
 		in.mu.Lock()
 		in.lastErr = time.Now().Format("02/01 15:04:05") + " " + err.Error()
 		in.mu.Unlock()
-		if in.stopping.Load() && attempt >= 2 {
+		// encerrando: não dá tempo de insistir; o lote vai para o arquivo e é gravado quando o serviço voltar
+		if in.stopping.Load() {
 			in.spill(batch, err)
 			return
 		}

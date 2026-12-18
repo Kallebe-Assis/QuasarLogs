@@ -49,7 +49,9 @@ type Server struct {
 	setupMu   sync.Mutex // impede dois "primeiro administrador" ao mesmo tempo
 	nonceMu   sync.Mutex
 	nonces    map[string]time.Time
-	pullMu    sync.Mutex // uma importação do NetQuasar por vez
+	pullMu    sync.Mutex    // uma importação do NetQuasar por vez
+	syncPages syncTracker   // lotes recebidos de cada devices.sync paginado
+	exportSem chan struct{} // limita exportações simultâneas (cada uma segura uma conexão do banco por minutos)
 }
 
 type ctxKey int
@@ -64,6 +66,7 @@ func userFrom(r *http.Request) *store.User {
 func (s *Server) Router() http.Handler {
 	s.loginFail = map[string][]time.Time{}
 	s.nonces = map[string]time.Time{}
+	s.exportSem = make(chan struct{}, 2)
 
 	r := chi.NewRouter()
 	r.Use(middleware.Recoverer)
@@ -73,14 +76,19 @@ func (s *Server) Router() http.Handler {
 		r.Use(middleware.NoCache)
 		r.Use(s.licenseGate)
 		r.Get("/license/status", s.licenseStatus)
-		r.Post("/license/refresh", s.licenseRefresh)
 		r.Get("/health", s.health)
 		r.Get("/setup/status", s.setupStatus)
-		r.Post("/setup", s.setup)
-		r.Post("/auth/login", s.login)
-		r.Post("/auth/logout", s.logout)
-		r.Post("/network/confirm", s.networkConfirm)
-		r.Post("/port/confirm", s.portConfirm)
+		// rotas sem sessão chamadas pela interface: também exigem o cabeçalho (um site de fora não consegue
+		// mandar formulário que faça login, logout ou confirme rede/porta no navegador de quem está logado)
+		r.Group(func(r chi.Router) {
+			r.Use(requireCSRFHeader)
+			r.Post("/license/refresh", s.licenseRefresh)
+			r.Post("/setup", s.setup)
+			r.Post("/auth/login", s.login)
+			r.Post("/auth/logout", s.logout)
+			r.Post("/network/confirm", s.networkConfirm)
+			r.Post("/port/confirm", s.portConfirm)
+		})
 
 		// webhook do NetQuasar (autenticado por assinatura HMAC, sem sessão)
 		r.Post("/integrations/netquasar/devices", s.netquasarDevices)
@@ -206,6 +214,16 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 			return
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), userKey, u)))
+	})
+}
+
+func requireCSRFHeader(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-QL-Request") != "1" {
+			writeErr(w, 403, "requisição recusada")
+			return
+		}
+		next.ServeHTTP(w, r)
 	})
 }
 

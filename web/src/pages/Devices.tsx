@@ -193,7 +193,7 @@ function Authorized() {
       {error && <Alert kind="bad">{error}</Alert>}
       <div className="card" style={{ padding: 0 }}>
         {!data ? (
-          <Loading />
+          error ? <div className="empty">Não foi possível carregar. Tente atualizar a página.</div> : <Loading />
         ) : data.length === 0 ? (
           <div className="empty">Nenhum equipamento cadastrado. Adicione manualmente ou integre com o NetQuasar.</div>
         ) : list.length === 0 ? (
@@ -465,13 +465,18 @@ function Unknown() {
 }
 
 // Guia exibido em Configurações → Como configurar o equipamento.
-export function Guide() {
+export function Guide({ syslog }: { syslog?: { udp_enabled: boolean; udp_port: number; tcp_enabled: boolean; tcp_port: number } }) {
   const { meta } = useMeta();
   const ip = window.location.hostname;
+  // portas configuradas em Coleta (o exemplo usa a UDP se estiver ligada, senão a TCP)
+  const udp = !syslog || syslog.udp_enabled ? syslog?.udp_port ?? 514 : 0;
+  const tcp = syslog?.tcp_enabled ? syslog.tcp_port : syslog ? 0 : 514;
+  const port = udp || tcp || 514;
+  const portLabel = [udp && `${udp} UDP`, tcp && `${tcp} TCP`].filter(Boolean).join(" ou ") || "514";
   const snippets: { title: string; code: string; note?: string }[] = [
     {
       title: "MikroTik (RouterOS)",
-      code: `/system logging action add name=quasarlogs target=remote remote=${ip} remote-port=514 bsd-syslog=yes syslog-facility=local0
+      code: `/system logging action add name=quasarlogs target=remote remote=${ip} remote-port=${port} bsd-syslog=yes syslog-facility=local0
 /system logging add topics=info action=quasarlogs
 /system logging add topics=warning action=quasarlogs
 /system logging add topics=error action=quasarlogs
@@ -482,21 +487,21 @@ export function Guide() {
       title: "Huawei VRP (switches e roteadores)",
       code: `system-view
 info-center enable
-info-center loghost ${ip}
+info-center loghost ${ip}${port !== 514 ? ` port ${port}` : ""}
 info-center loghost source <interface-de-gerência>
 commit`,
     },
     {
       title: "Cisco IOS / compatíveis",
       code: `configure terminal
-logging host ${ip}
+logging host ${ip}${port !== 514 ? ` transport udp port ${port}` : ""}
 logging trap informational
 logging source-interface <interface-de-gerência>
 end`,
     },
     {
       title: "Linux (rsyslog)",
-      code: `echo '*.* @${ip}:514' > /etc/rsyslog.d/90-quasarlogs.conf
+      code: `echo '*.* ${udp ? "@" : "@@"}${ip}:${port}' > /etc/rsyslog.d/90-quasarlogs.conf
 systemctl restart rsyslog`,
       note: "Use @@ no lugar de @ para enviar por TCP.",
     },
@@ -504,7 +509,7 @@ systemctl restart rsyslog`,
   return (
     <div className="card">
       <Alert kind="info">
-        Aponte o syslog do equipamento para <b className="mono">{ip}</b>, porta <b>514</b> (UDP ou TCP), e cadastre o IP de origem em Autorizados. Os comandos
+        Aponte o syslog do equipamento para <b className="mono">{ip}</b>, porta <b>{portLabel}</b>, e cadastre o IP de origem em Autorizados. Os comandos
         abaixo são exemplos: confira no manual do seu modelo (OLTs de cada fabricante têm sintaxe própria).
       </Alert>
       {snippets.map((s) => (

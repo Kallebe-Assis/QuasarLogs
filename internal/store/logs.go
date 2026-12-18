@@ -35,13 +35,20 @@ type LogFilter struct {
 	Program     string
 	Host        string
 	Text        string // termos: todos precisam aparecer; "frase exata"; -palavra exclui
-	Kind        string // tipo de equipamento (olt, mikrotik...)
-	Severities  []int  // severidades exatas (se informado, substitui MaxSeverity)
-	Cursor      string // "unixnano:id" (página seguinte, mais antiga)
-	After       string // "unixnano:id" (só os mais novos, para o modo ao vivo)
-	Limit       int
-	Offset      int  // pula N logs (paginação por número de página)
-	FromEnd     bool // conta a posição a partir do mais antigo (página final sem varrer tudo)
+	Kind        string // tipo de equipamento (olt, mikrotik...); vários separados por vírgula
+	// filtros avançados (modal de filtros da tela de logs)
+	NotDeviceIDs []int  // esconde estes equipamentos
+	Facilities   []int  // facility exata (0..23)
+	AnyText      string // pelo menos um destes termos aparece
+	NotText      string // nenhum destes termos aparece
+	NotProgram   string // programa NÃO contém
+	NotHost      string // hostname NÃO contém
+	Severities   []int  // severidades exatas (se informado, substitui MaxSeverity)
+	Cursor       string // "unixnano:id" (página seguinte, mais antiga)
+	After        string // "unixnano:id" (só os mais novos, para o modo ao vivo)
+	Limit        int
+	Offset       int  // pula N logs (paginação por número de página)
+	FromEnd      bool // conta a posição a partir do mais antigo (página final sem varrer tudo)
 }
 
 // CountCap é até onde o total é contado exatamente; acima disso a tela mostra "200.000+".
@@ -97,21 +104,50 @@ func (f *LogFilter) where() (string, []any, error) {
 	} else if f.MaxSeverity >= 0 && f.MaxSeverity < 7 {
 		add("l.severity <= ?", f.MaxSeverity)
 	}
-	if k := strings.TrimSpace(f.Kind); k != "" {
-		add("l.device_id IN (SELECT id FROM devices WHERE kind = ?)", k)
+	var kinds []string
+	for _, k := range strings.Split(f.Kind, ",") {
+		if k = strings.TrimSpace(k); k != "" {
+			kinds = append(kinds, k)
+		}
+	}
+	if len(kinds) > 0 {
+		add("l.device_id IN (SELECT id FROM devices WHERE kind = ANY(?))", kinds)
+	}
+	if len(f.NotDeviceIDs) > 0 {
+		add("(l.device_id IS NULL OR NOT (l.device_id = ANY(?)))", f.NotDeviceIDs)
+	}
+	if len(f.Facilities) > 0 {
+		add("l.facility = ANY(?)", f.Facilities)
 	}
 	if s := strings.TrimSpace(f.Program); s != "" {
 		add("l.program ILIKE ?", likeEscape(s))
 	}
+	if s := strings.TrimSpace(f.NotProgram); s != "" {
+		add("l.program NOT ILIKE ?", likeEscape(s))
+	}
 	if s := strings.TrimSpace(f.Host); s != "" {
 		add("l.hostname ILIKE ?", likeEscape(s))
 	}
+	if s := strings.TrimSpace(f.NotHost); s != "" {
+		add("l.hostname NOT ILIKE ?", likeEscape(s))
+	}
 	inc, exc := SearchTerms(f.Text)
+	// "não contém": cada termo (ou "frase") vira uma exclusão
+	notInc, notExc := SearchTerms(f.NotText)
+	exc = append(exc, append(notInc, notExc...)...)
 	for _, t := range inc {
 		add("l.message ILIKE ?", likeEscape(t))
 	}
 	for _, t := range exc {
 		add("l.message NOT ILIKE ?", likeEscape(t))
+	}
+	// "qualquer um": basta um dos termos aparecer
+	if anyInc, _ := SearchTerms(f.AnyText); len(anyInc) > 0 {
+		pats := make([]string, len(anyInc))
+		for i, t := range anyInc {
+			pats[i] = likeEscape(t)
+		}
+		add("l.message ILIKE ANY(?)", pats)
 	}
 	return strings.Join(conds, " AND "), args, nil
 }

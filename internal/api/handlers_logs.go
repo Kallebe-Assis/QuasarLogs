@@ -72,6 +72,18 @@ func parseFilter(r *http.Request) (store.LogFilter, error) {
 		}
 	}
 	f.Kind = q.Get("kind")
+	for _, p := range strings.Split(q.Get("not_device"), ",") {
+		if id, err := strconv.Atoi(strings.TrimSpace(p)); err == nil && id > 0 {
+			f.NotDeviceIDs = append(f.NotDeviceIDs, id)
+		}
+	}
+	for _, p := range strings.Split(q.Get("facility"), ",") {
+		if n, err := strconv.Atoi(strings.TrimSpace(p)); err == nil && n >= 0 && n <= 23 {
+			f.Facilities = append(f.Facilities, n)
+		}
+	}
+	f.AnyText, f.NotText = q.Get("any"), q.Get("not")
+	f.NotProgram, f.NotHost = q.Get("not_program"), q.Get("not_host")
 	if v := q.Get("limit"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
 			f.Limit = n
@@ -133,6 +145,10 @@ func (s *Server) logsExport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	if !s.acquireExport(w) {
+		return
+	}
+	defer func() { <-s.exportSem }()
 	format := r.URL.Query().Get("format")
 	if format != "txt" {
 		format = "csv"
@@ -294,4 +310,15 @@ func (s *Server) dismissUnknown(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]bool{"ok": true})
+}
+
+// acquireExport reserva uma das 2 vagas de exportação; sem vaga, responde 429.
+func (s *Server) acquireExport(w http.ResponseWriter) bool {
+	select {
+	case s.exportSem <- struct{}{}:
+		return true
+	default:
+		writeErr(w, 429, "já há 2 exportações em andamento; tente de novo em alguns minutos")
+		return false
+	}
 }

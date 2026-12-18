@@ -70,6 +70,12 @@ fi
 
 # ---------------- remoção ----------------
 titulo "Parando e removendo o serviço"
+# troca de rede ainda sem confirmar: desfaz agora (depois o helper não existe mais para o timer chamar)
+if [[ -f "$ROOTST/net-backup/pending" && -x "$APP/bin/ql-helper" ]]; then
+  run "troca de rede não confirmada desfeita" "$APP/bin/ql-helper" net-rollback
+fi
+systemctl disable quasarlogs-boot-check >/dev/null 2>&1
+rm -f "$BOOTUNIT"
 if systemctl is-active --quiet quasarlogs; then run "serviço parado" systemctl stop quasarlogs; fi
 systemctl disable quasarlogs >/dev/null 2>&1
 [[ -f "$UNIT" ]] && run "unidade systemd removida" rm -f "$UNIT"
@@ -79,7 +85,8 @@ systemctl stop quasarlogs-net-rollback.timer quasarlogs-port-rollback.timer >/de
 
 titulo "Removendo a configuração do rsyslog"
 [[ -f "$RSYSLOG_CONF" ]] && run "arquivo $RSYSLOG_CONF removido" rm -f "$RSYSLOG_CONF"
-rm -f /var/spool/rsyslog/quasarlogs_fila* 2>/dev/null
+# a fila em disco do rsyslog só sai na remoção completa (na simples ela guarda logs ainda não gravados)
+[[ "$MODO" == --completa ]] && rm -f /var/spool/rsyslog/quasarlogs_fila* 2>/dev/null
 for f in /etc/rsyslog.conf /etc/rsyslog.d/*.conf; do
   if [[ -f "$f.antes-quasarlogs" ]]; then
     run "configuração original restaurada: $f" mv "$f.antes-quasarlogs" "$f"
@@ -95,6 +102,7 @@ titulo "Removendo o programa"
 [[ -f "$SUDOERS" ]] && run "regra sudo removida" rm -f "$SUDOERS"
 rm -f /usr/local/bin/quasarlogs
 [[ -d "$APP" ]] && run "pasta $APP removida" rm -rf "$APP"
+rm -rf "$ROOTST/net-backup" "$ROOTST/port-backup" "$ROOTST/update" 2>/dev/null
 
 if [[ "$MODO" == --completa ]]; then
   titulo "Apagando banco de dados e dados"
@@ -108,6 +116,8 @@ if [[ "$MODO" == --completa ]]; then
   fi
   [[ -d "$DATA" ]] && run "pasta $DATA apagada" rm -rf "$DATA"
   [[ -d "$ETC" ]] && run "pasta $ETC apagada" rm -rf "$ETC"
+  [[ -d "$ROOTST" ]] && run "pasta $ROOTST (cópias de segurança) apagada" rm -rf "$ROOTST"
+  [[ -d "$LOGDIR" ]] && info "registros dos scripts mantidos em $LOGDIR (apague à mão se quiser)"
   id quasarlogs >/dev/null 2>&1 && run "usuário de sistema quasarlogs apagado" userdel quasarlogs
 fi
 

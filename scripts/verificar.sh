@@ -33,5 +33,19 @@ info "logs na última hora: $(psql "$URL" -qtAXc "select count(*) from logs wher
 info "equipamentos autorizados: $(psql "$URL" -qtAXc "select count(*) from devices where enabled" 2>/dev/null)"
 DEF="$(psql "$URL" -qtAXc "select count(*) from logs_default" 2>/dev/null)"
 [[ "${DEF:-0}" -eq 0 ]] && ok "nenhum log caiu fora das partições diárias" || aviso "$DEF log(s) na partição padrão (relógio de algum equipamento/servidor errado?)"
+AMANHA="logs_p$(date -u -d tomorrow +%Y%m%d)"
+[[ "$(psql "$URL" -qtAXc "select to_regclass('$AMANHA') is not null" 2>/dev/null)" == t ]] \
+  && ok "partição de amanhã já criada ($AMANHA)" || aviso "a partição de amanhã ($AMANHA) ainda não existe (a manutenção cria a cada 10 min)"
+
+titulo "Alterações pendentes"
+if [[ -f "$ROOTST/net-backup/pending" ]]; then
+  systemctl is-active --quiet quasarlogs-net-rollback.timer && aviso "troca de rede aguardando confirmação (volta sozinha se não confirmar)" \
+    || erro "troca de rede sem confirmar e sem o desfazer agendado: rode $APP/bin/ql-helper net-rollback ou confirme pela interface"
+else ok "nenhuma troca de rede pendente"; fi
+if [[ -f "$ROOTST/port-backup/porta-anterior" ]]; then
+  systemctl is-active --quiet quasarlogs-port-rollback.timer && aviso "troca de porta aguardando confirmação" \
+    || erro "troca de porta sem confirmar e sem o desfazer agendado: rode $APP/bin/ql-helper port-rollback"
+else ok "nenhuma troca de porta pendente"; fi
+systemctl is-enabled --quiet quasarlogs-boot-check 2>/dev/null && ok "desfazer no boot habilitado" || aviso "unidade quasarlogs-boot-check não habilitada (rode o instalar.sh de novo)"
 
 resumo

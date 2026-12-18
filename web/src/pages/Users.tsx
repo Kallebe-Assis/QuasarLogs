@@ -73,7 +73,7 @@ export function UsersTab() {
       {error && <Alert kind="bad">{error}</Alert>}
       <div className="card" style={{ padding: 0 }}>
         {!data ? (
-          <Loading />
+          error ? <div className="empty">Não foi possível carregar. Tente atualizar a página.</div> : <Loading />
         ) : sorted.length === 0 ? (
           <NoResults
             onClear={() => {
@@ -138,6 +138,9 @@ export function UsersTab() {
 }
 
 function UserModal({ user, onClose, onSaved }: { user: User | null; onClose: () => void; onSaved: () => void }) {
+  const { meta } = useMeta();
+  // a própria conta não pode se desativar nem deixar de ser administradora (ficaria trancada para fora)
+  const self = !!user && user.id === meta?.user.id;
   const toast = useToast();
   const [f, setF] = useState({
     name: user?.name ?? "",
@@ -192,12 +195,13 @@ function UserModal({ user, onClose, onSaved }: { user: User | null; onClose: () 
         </>
       )}
       <Field label="Perfil">
-        <select value={f.role} onChange={(e) => setF({ ...f, role: e.target.value as User["role"] })}>
+        <select value={f.role} onChange={(e) => setF({ ...f, role: e.target.value as User["role"] })} disabled={self}>
           <option value="operator">Operador (consulta)</option>
           <option value="admin">Administrador</option>
         </select>
       </Field>
-      {user && <Check label="Ativo (pode fazer login)" checked={f.active} onChange={(v) => setF({ ...f, active: v })} />}
+      {user && !self && <Check label="Ativo (pode fazer login)" checked={f.active} onChange={(v) => setF({ ...f, active: v })} />}
+      {self && <p className="hint">Esta é a sua conta: o perfil e a situação só podem ser mudados por outro administrador.</p>}
     </Modal>
   );
 }

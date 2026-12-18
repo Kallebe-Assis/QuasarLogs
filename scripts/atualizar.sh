@@ -32,6 +32,9 @@ restaurar_arquivos() {
   done
   [[ -f "$src/quasarlogs.service" ]] && cp -a "$src/quasarlogs.service" "$UNIT"
   [[ -f "$src/sudoers" ]] && cp -a "$src/sudoers" "$SUDOERS"
+  if [[ -f "$src/postgres.conf" && -n "${PGCONF:-}" ]] && ! confere_sha "$src/postgres.conf" "$PGCONF"; then
+    install -m 0644 -o root -g root "$src/postgres.conf" "$PGCONF" && systemctl restart postgresql
+  fi
   systemctl daemon-reload
   systemctl reset-failed quasarlogs >/dev/null 2>&1
   confere_sha "$src/bin/quasarlogs" "$APP/bin/quasarlogs" && ok "arquivos de $(basename "$src") restaurados" || erro "falha ao restaurar os arquivos"
@@ -42,8 +45,9 @@ restaurar_arquivos() {
 # ---------------- modo manual: --reverter ----------------
 if [[ "${1:-}" == --reverter ]]; then
   init_log atualizar-reverter "$@"
-  ULT="$(ls -1dt "$DATA/backups"/arquivos-* 2>/dev/null | head -1)"
-  [[ -n "$ULT" && -x "$ULT/bin/quasarlogs" ]] || { echo "nenhuma cópia de versão anterior em $DATA/backups"; exit 1; }
+  ULT="$(ls -1dt "$BACKUPS"/arquivos-* 2>/dev/null | head -1)"
+  [[ -n "$ULT" && -x "$ULT/bin/quasarlogs" ]] || { echo "nenhuma cópia de versão anterior em $BACKUPS"; exit 1; }
+  PGCONF="/etc/postgresql/$(ls /etc/postgresql 2>/dev/null | sort -V | tail -1)/main/conf.d/quasarlogs.conf"
   echo "${C_TIT}Voltando para a versão salva em $ULT ($("$ULT/bin/quasarlogs" version 2>/dev/null | awk '{print $3}'))${C_0}"
   echo "Versão instalada agora: $("$APP/bin/quasarlogs" version 2>/dev/null | awk '{print $3}')"
   read -rp "Confirmar? (s/N): " c
@@ -118,23 +122,29 @@ fi
 # ---------------- cópias de segurança ----------------
 titulo "Cópias de segurança"
 TS="$(date +%Y%m%d-%H%M%S)"
-install -d -m 0750 -o quasarlogs -g quasarlogs "$DATA/backups"
-BK="$DATA/backups/config-antes-de-$NOVA-$TS.sql.gz"
+# cópias numa pasta só do root: o serviço não pode trocar o que a volta automática restaura
+install -d -m 0755 -o root -g root "$ROOTST" && install -d -m 0700 -o root -g root "$BACKUPS" \
+  || abortar "não consegui criar $BACKUPS"
+migra_pastas_antigas
+BK="$BACKUPS/config-antes-de-$NOVA-$TS.sql.gz"
 if (cd / && sudo -u postgres pg_dump --exclude-table-data='logs*' quasarlogs 2>>"$QL_LOG") | gzip > "$BK" && gzip -t "$BK" && [[ $(stat -c %s "$BK") -gt 1000 ]]; then
   ok "configurações do banco salvas ($(du -h "$BK" | cut -f1)): $BK"
 else
   rm -f "$BK"; abortar "a cópia das configurações do banco falhou"
 fi
-ARQ="$DATA/backups/arquivos-$ATUAL-$TS"
+ARQ="$BACKUPS/arquivos-$ATUAL-$TS"
 mkdir -p "$ARQ"
 for f in bin/quasarlogs bin/ql-helper instalar.sh atualizar.sh desinstalar.sh verificar.sh lib.sh VERSION; do
   [[ -e "$APP/$f" ]] && { mkdir -p "$ARQ/$(dirname "$f")"; cp -a "$APP/$f" "$ARQ/$f"; }
 done
 cp -a "$UNIT" "$ARQ/quasarlogs.service" 2>/dev/null
 cp -a "$SUDOERS" "$ARQ/sudoers" 2>/dev/null
+PGCONF="/etc/postgresql/$(ls /etc/postgresql 2>/dev/null | sort -V | tail -1)/main/conf.d/quasarlogs.conf"
+[[ -f "$PGCONF" ]] && cp -a "$PGCONF" "$ARQ/postgres.conf"
 confere_sha "$APP/bin/quasarlogs" "$ARQ/bin/quasarlogs" && ok "arquivos da versão atual salvos em $ARQ" || abortar "a cópia dos arquivos atuais falhou"
-ls -1dt "$DATA/backups"/config-*.sql.gz 2>/dev/null | tail -n +11 | xargs -r rm -f
-ls -1dt "$DATA/backups"/arquivos-* 2>/dev/null | tail -n +4 | xargs -r rm -rf
+ls -1dt "$BACKUPS"/config-*.sql.gz 2>/dev/null | tail -n +11 | xargs -r rm -f
+ls -1dt "$BACKUPS"/arquivos-* 2>/dev/null | tail -n +4 | xargs -r rm -rf
+ls -1t "$LOGDIR"/instalar-*.log "$LOGDIR"/atualizar-*.log 2>/dev/null | tail -n +21 | xargs -r rm -f
 info "mantidas as 10 últimas cópias do banco e as 3 últimas dos arquivos"
 
 reverter() {
@@ -170,6 +180,11 @@ install -m 0440 "$PKG/deploy/sudoers/quasarlogs" "$SUDOERS" && visudo -cf "$SUDO
   && ok "regra sudo atualizada e validada" || { erro "regra sudo inválida"; reverter; }
 install -m 0644 "$PKG/deploy/systemd/quasarlogs.service" "$UNIT" && systemctl daemon-reload \
   && ok "unidade systemd atualizada" || { erro "falha na unidade systemd"; reverter; }
+if [[ -f "$PKG/deploy/systemd/quasarlogs-boot-check.service" ]]; then
+  install -m 0644 "$PKG/deploy/systemd/quasarlogs-boot-check.service" "$BOOTUNIT" && systemctl daemon-reload \
+    && systemctl enable quasarlogs-boot-check >/dev/null 2>&1 && ok "desfazer no boot (rede/porta sem confirmar) instalado" \
+    || aviso "não consegui instalar a unidade quasarlogs-boot-check"
+fi
 PGVER="$(ls /etc/postgresql 2>/dev/null | sort -V | tail -1)"
 if [[ -f "$PKG/deploy/postgres/quasarlogs.conf" && -n "$PGVER" ]] && ! confere_sha "$PKG/deploy/postgres/quasarlogs.conf" "/etc/postgresql/$PGVER/main/conf.d/quasarlogs.conf"; then
   install -m 0644 "$PKG/deploy/postgres/quasarlogs.conf" "/etc/postgresql/$PGVER/main/conf.d/quasarlogs.conf"

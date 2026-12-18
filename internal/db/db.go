@@ -18,12 +18,15 @@ var migrationsFS embed.FS
 
 // Connect abre o pool, tentando de novo por até 2 minutos (o PostgreSQL pode subir
 // depois do Quasar Logs quando o contêiner reinicia).
-func Connect(ctx context.Context, url string) (*pgxpool.Pool, error) {
+func Connect(ctx context.Context, url string) (*pgxpool.Pool, error) { return ConnectN(ctx, url, 8) }
+
+// ConnectN é o Connect com o número máximo de conexões.
+func ConnectN(ctx context.Context, url string, maxConns int32) (*pgxpool.Pool, error) {
 	cfg, err := pgxpool.ParseConfig(url)
 	if err != nil {
 		return nil, fmt.Errorf("QL_DATABASE_URL inválida: %w", err)
 	}
-	cfg.MaxConns = 8
+	cfg.MaxConns = maxConns
 	cfg.MinConns = 1
 	cfg.MaxConnIdleTime = 5 * time.Minute
 

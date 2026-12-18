@@ -37,7 +37,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
 
 // ---------- peças ----------
 
-export function Modal(props: { title: string; onClose: () => void; children: ReactNode; footer?: ReactNode; wide?: boolean }) {
+export function Modal(props: { title: string; onClose: () => void; children: ReactNode; footer?: ReactNode; wide?: boolean; width?: number }) {
   useEffect(() => {
     const h = (e: KeyboardEvent) => e.key === "Escape" && props.onClose();
     window.addEventListener("keydown", h);
@@ -45,7 +45,7 @@ export function Modal(props: { title: string; onClose: () => void; children: Rea
   }, [props.onClose]);
   return (
     <div className="modal-back" onMouseDown={(e) => e.target === e.currentTarget && props.onClose()}>
-      <div className="modal" style={props.wide ? { width: "min(760px, 100%)" } : undefined}>
+      <div className="modal" role="dialog" aria-modal="true" aria-label={props.title} style={props.width ? { width: `min(${props.width}px, 100%)` } : props.wide ? { width: "min(760px, 100%)" } : undefined}>
         <header>
           <h3>{props.title}</h3>
           <button className="btn ghost sm" onClick={props.onClose} aria-label="Fechar">
@@ -98,13 +98,16 @@ export function SevBadge({ n }: { n: number }) {
   return <span className={`sev s${s.n}`}>{s.key}</span>;
 }
 
-export function Field(props: { label: ReactNode; hint?: ReactNode; children: ReactNode }) {
+// Field: rótulo + campo. Com plain, vira <div> (para conteúdo com botões: num <label>, clicar no texto
+// aciona o primeiro botão de dentro).
+export function Field(props: { label: ReactNode; hint?: ReactNode; children: ReactNode; plain?: boolean }) {
+  const Tag = props.plain ? "div" : "label";
   return (
-    <label className="field">
+    <Tag className="field">
       <span>{props.label}</span>
       {props.children}
       {props.hint && <small>{props.hint}</small>}
-    </label>
+    </Tag>
   );
 }
 

@@ -11,26 +11,90 @@
 #   port-confirm                       cancela o desfazer automático da porta
 #   port-rollback                      volta a porta anterior (chamado pelo timer)
 #   update-start URL DESCRIÇÃO         roda o atualizar.sh com o pacote da Release (só do repositório configurado)
+#   boot-check                         no boot: desfaz rede/porta que ficaram sem confirmar (o timer não sobrevive ao reboot)
+#
+# Segurança: o serviço roda como «quasarlogs» e é dono de /var/lib/quasarlogs. Por isso o helper NUNCA confia em nada
+# de lá além do conteúdo dos arquivos de preparação, que é copiado sem seguir links e conferido linha a linha contra
+# o que o Quasar Logs gera. Cópias de segurança e o estado da atualização ficam em $ROOTST, que só o root altera.
 set -euo pipefail
 # erro inesperado (set -e) não sai calado: o serviço mostra esta mensagem na tela
 trap 'echo "falha inesperada no helper ($cmd, linha $LINENO)" >&2' ERR
 cmd=""
 
 STAGING="/var/lib/quasarlogs/staging"
-NETBAK="/var/lib/quasarlogs/net-backup"
-PORTBAK="/var/lib/quasarlogs/port-backup"
+ROOTST="/var/lib/quasarlogs-root"   # root:root 0755; o serviço só lê o andamento da atualização
+NETBAK="$ROOTST/net-backup"
+PORTBAK="$ROOTST/port-backup"
+UPD="$ROOTST/update"
 ENVF="/etc/quasarlogs/quasarlogs.env"
 RSYSLOG_CONF="/etc/rsyslog.d/10-quasarlogs.conf"
 SELF="/opt/quasarlogs/bin/ql-helper"
 
 die() { echo "$*" >&2; exit 1; }
 
+rootdir() {
+  install -d -m 0755 -o root -g root "$ROOTST"
+  [[ -d "$ROOTST" && ! -L "$ROOTST" && "$(stat -c %u "$ROOTST")" == 0 ]] || die "$ROOTST não pertence ao root"
+}
+
+WORK=""
+cleanup_work() { [[ -n "$WORK" ]] && rm -rf "$WORK"; return 0; }
+trap cleanup_work EXIT
+
+# staged copia o arquivo de preparação para uma pasta do root, SEM seguir links (um link trocado no meio do caminho
+# vira cópia de link e é recusado), e devolve o caminho da cópia. Daí em diante só a cópia é usada.
 staged() {
-  local f
-  f="$(readlink -f -- "$1")" || die "arquivo inválido"
-  [[ "$f" == "$STAGING"/* ]] || die "arquivo fora da pasta de preparação"
-  [[ -f "$f" ]] || die "arquivo não encontrado: $f"
-  echo "$f"
+  local name="$1" dst
+  [[ "$name" =~ ^$STAGING/[A-Za-z0-9._-]+$ ]] || die "arquivo fora da pasta de preparação"
+  [[ -n "$WORK" ]] || WORK="$(mktemp -d /run/ql-helper.XXXXXX)"
+  dst="$WORK/$(basename -- "$name")"
+  cp -P --no-preserve=all -- "$name" "$dst" 2>/dev/null || die "arquivo não encontrado na pasta de preparação"
+  [[ -f "$dst" && ! -L "$dst" ]] || die "arquivo de preparação inválido (não é um arquivo comum)"
+  (( $(stat -c %s "$dst") <= 65536 )) || die "arquivo de preparação grande demais"
+  echo "$dst"
+}
+
+# check_rsyslog: só aceita o que o Quasar Logs gera (entradas imudp/imtcp e saída omfwd para o próprio serviço).
+# Recusa qualquer outro módulo/ação (omprog, omfile, imfile...), include e diretivas antigas ($...).
+check_rsyslog() {
+  local f="$1" n m v norm
+  # normaliza (aspas simples, espaços em volta do =) para ninguém escapar da conferência com formatação diferente
+  norm="$(tr "'" '"' < "$f" | sed -E "s/[[:space:]]*=[[:space:]]*/=/g")"
+  grep -qiE "include|[$][A-Za-z]|omprog|ompipe|omfile|imfile|mmexternal|file=\"|binary=" <<<"$norm" \
+    && die "configuração do rsyslog recusada: contém módulo ou diretiva não permitida"
+  # toda ocorrência de type/load (fora queue.type) precisa ter um valor permitido
+  n="$(grep -oiE "(^|[^.[:alnum:]_])(type|load)([^[:alnum:]_.]|$)" <<<"$norm" | wc -l)" || true
+  m="$(grep -oE "(^|[^.[:alnum:]_])(type|load)=\"(list|omfwd|imudp|imtcp)\"" <<<"$norm" | wc -l)" || true
+  [[ "$n" == "$m" ]] || die "configuração do rsyslog recusada: só são permitidos os módulos imudp/imtcp e a saída omfwd"
+  for v in $(grep -oE "filename=\"[^\"]*\"" <<<"$norm" | cut -d\" -f2 | sort -u); do
+    [[ "$v" == "quasarlogs_fila" ]] || die "configuração do rsyslog recusada: fila $v não permitida"
+  done
+  n="$(grep -oiE "target=" <<<"$norm" | wc -l)" || true
+  m="$(grep -oE "target=\"(127\.0\.0\.1|localhost|::1)\"" <<<"$norm" | wc -l)" || true
+  [[ "$n" == "$m" ]] || die "configuração do rsyslog recusada: o destino precisa ser o próprio servidor"
+}
+
+# check_interfaces: cada linha precisa ser uma opção comum de rede OU já existir no arquivo atual (do root).
+# Assim ninguém consegue incluir up/pre-up/post-up/source novos (comandos que o ifup roda como root).
+check_interfaces() {
+  local f="$1" line t
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    t="$(echo "$line" | sed -E "s/^[[:space:]]+//; s/[[:space:]]+$//")"
+    [[ -z "$t" || "$t" == \#* ]] && continue
+    if [[ "$t" =~ ^(auto|allow-hotplug|allow-auto)[[:space:]]+[A-Za-z0-9_.:@-]+([[:space:]]+[A-Za-z0-9_.:@-]+)*$ ]] \
+      || [[ "$t" =~ ^iface[[:space:]]+[A-Za-z0-9_.:@-]+[[:space:]]+inet6?[[:space:]]+(static|dhcp|manual|loopback|auto)$ ]] \
+      || [[ "$t" =~ ^(address|netmask|gateway|broadcast|network|mtu|metric|dns-nameservers|dns-search|dns-domain|hwaddress)[[:space:]]+[A-Za-z0-9_.:/[:space:]-]+$ ]]; then
+      continue
+    fi
+    grep -qxF -- "$line" /etc/network/interfaces 2>/dev/null && continue
+    die "configuração de rede recusada: linha não permitida (só endereço, máscara, gateway, DNS e o que já existia)"
+  done < "$f"
+}
+
+check_resolv() {
+  grep -vE "^[[:space:]]*(#.*)?$|^(nameserver|search|domain|options)[[:space:]]+[A-Za-z0-9_.:%[:space:]-]+$" "$1" >/dev/null \
+    && die "resolv.conf recusado: só nameserver, search, domain e options"
+  return 0
 }
 
 # grava o resolv.conf sem apagá-lo (pode ser montado pelo LXC/Docker); link simbólico é trocado por arquivo
@@ -64,7 +128,8 @@ restart_iface() {
 cmd="${1:-}"; shift || true
 case "$cmd" in
   rsyslog-apply)
-    src="$(staged "${1:-}")"
+    src="$(staged "${1:-}")" || exit 1
+    check_rsyslog "$src"
     bak=""
     if [[ -f "$RSYSLOG_CONF" ]]; then bak="$(mktemp)"; cp -a "$RSYSLOG_CONF" "$bak"; fi
     install -m 0644 -o root -g root "$src" "$RSYSLOG_CONF"
@@ -90,15 +155,16 @@ case "$cmd" in
     [[ "$iface" =~ ^[a-zA-Z0-9_.-]{1,15}$ ]] || die "interface inválida"
     [[ -e "/sys/class/net/$iface" ]] || die "interface $iface não existe"
     [[ "$secs" =~ ^[0-9]+$ ]] && (( secs >= 30 && secs <= 600 )) || die "tempo inválido"
-    ifile="$(staged "$ifile")"
-    [[ "$rfile" == "-" ]] || rfile="$(staged "$rfile")"
+    ifile="$(staged "$ifile")" || exit 1; check_interfaces "$ifile"
+    if [[ "$rfile" != "-" ]]; then rfile="$(staged "$rfile")" || exit 1; check_resolv "$rfile"; fi
+    rootdir
 
     # cancela um desfazer pendente (vale a última alteração)
     systemctl stop quasarlogs-net-rollback.timer quasarlogs-net-rollback.service >/dev/null 2>&1 || true
     systemctl reset-failed quasarlogs-net-rollback.timer quasarlogs-net-rollback.service >/dev/null 2>&1 || true
 
     # 1) guarda a rede original (só na primeira alteração ainda não confirmada)
-    mkdir -p "$NETBAK"; chmod 700 "$NETBAK"
+    install -d -m 0700 -o root -g root "$NETBAK"
     if [[ ! -f "$NETBAK/pending" ]]; then
       cp -a /etc/network/interfaces "$NETBAK/interfaces"
       cp -L /etc/resolv.conf "$NETBAK/resolv.conf" 2>/dev/null || true
@@ -136,7 +202,7 @@ case "$cmd" in
     set +e
     [[ -f "$NETBAK/pending" ]] || { echo "nada para desfazer"; exit 0; }
     iface="$(cat "$NETBAK/pending")"
-    cp -a "$NETBAK/interfaces" /etc/network/interfaces
+    install -m 0644 -o root -g root "$NETBAK/interfaces" /etc/network/interfaces
     [[ -f "$NETBAK/resolv.conf" ]] && write_resolv "$NETBAK/resolv.conf"
     [[ -f "$NETBAK/had-pve-ignore-if" ]] || rm -f /etc/network/.pve-ignore.interfaces
     [[ -f "$NETBAK/had-pve-ignore-resolv" ]] || rm -f /etc/.pve-ignore.resolv.conf
@@ -155,7 +221,7 @@ case "$cmd" in
     cur="$(grep -E '^QL_HTTP_ADDR=' "$ENVF" | head -1 | cut -d= -f2- || true)"; cur="${cur##*:}"; cur="${cur:-7070}"
     [[ "$port" != "$cur" ]] || die "a interface já está na porta $port"
     # porta ocupada por outro programa (TCP, qualquer endereço)
-    if ss -ltnH "sport = :$port" 2>/dev/null | grep -q .; then
+    if [[ -n "$(ss -ltnH "sport = :$port" 2>/dev/null)" ]]; then
       dono="$(ss -ltnpH "sport = :$port" 2>/dev/null | grep -o 'users:(("[^"]*' | head -1 | cut -d'"' -f2)"
       die "a porta $port já está em uso${dono:+ por $dono}"
     fi
@@ -164,8 +230,10 @@ case "$cmd" in
     systemctl reset-failed quasarlogs-port-rollback.timer quasarlogs-port-rollback.service >/dev/null 2>&1 || true
 
     # guarda o arquivo original (só na primeira troca ainda não confirmada)
-    mkdir -p "$PORTBAK"; chmod 700 "$PORTBAK"
-    [[ -f "$PORTBAK/quasarlogs.env" ]] || cp -a "$ENVF" "$PORTBAK/quasarlogs.env"
+    # guarda só a porta anterior (desfazer não pode trazer de volta outras linhas antigas do arquivo)
+    rootdir
+    install -d -m 0700 -o root -g root "$PORTBAK"
+    [[ -f "$PORTBAK/porta-anterior" ]] || echo "$cur" > "$PORTBAK/porta-anterior"
 
     # agenda o desfazer ANTES de mexer em qualquer coisa
     systemd-run --quiet --unit=quasarlogs-port-rollback --on-active="${secs}s" --timer-property=AccuracySec=1s "$SELF" port-rollback \
@@ -189,8 +257,9 @@ case "$cmd" in
 
   port-rollback)
     set +e
-    [[ -f "$PORTBAK/quasarlogs.env" ]] || { echo "nada para desfazer"; exit 0; }
-    cp -a "$PORTBAK/quasarlogs.env" "$ENVF"
+    [[ -f "$PORTBAK/porta-anterior" ]] || { echo "nada para desfazer"; exit 0; }
+    old="$(tr -dc 0-9 < "$PORTBAK/porta-anterior")"
+    [[ -n "$old" ]] && set_http_port "$old"
     rm -rf "$PORTBAK"
     restart_service_later 1
     logger -t quasarlogs "porta da interface web restaurada automaticamente (alteração não confirmada)"
@@ -208,9 +277,9 @@ case "$cmd" in
     systemctl is-active --quiet quasarlogs-update && die "já há uma atualização em andamento"
     systemctl reset-failed quasarlogs-update >/dev/null 2>&1 || true
 
-    UPD=/var/lib/quasarlogs/update
+    rootdir
     rm -rf "$UPD"
-    install -d -m 0750 -o root -g quasarlogs "$UPD"
+    install -d -m 0755 -o root -g root "$UPD"
     date -u +%FT%TZ > "$UPD/inicio"
     echo "$alvo" > "$UPD/alvo"
     : > "$UPD/saida.log"
@@ -221,6 +290,14 @@ case "$cmd" in
       _ "$url" "$UPD" || die "não consegui iniciar a atualização"
     logger -t quasarlogs "atualização iniciada pela interface: $url" || true
     echo "atualização iniciada"
+    ;;
+
+  boot-check)
+    # chamado no boot (quasarlogs-boot-check.service): o prazo de confirmação já passou
+    set +e
+    [[ -f "$NETBAK/pending" ]] && "$SELF" net-rollback
+    [[ -f "$PORTBAK/porta-anterior" ]] && "$SELF" port-rollback
+    exit 0
     ;;
 
   *)

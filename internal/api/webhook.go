@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Kallebe-Assis/QuasarLogs/internal/store"
@@ -241,7 +242,11 @@ func (s *Server) netquasarNative(w http.ResponseWriter, r *http.Request, body []
 		if in.SyncID == "" { // sem sync_id: trata como lista completa num lote só
 			res, err = s.Store.UpsertFromNetQuasar(r.Context(), list, true, cfg.DisableMissingSync)
 		} else {
-			res, err = s.Store.SyncPageFromNetQuasar(r.Context(), list, in.SyncID, in.LastPage, cfg.DisableMissingSync)
+			complete := s.syncPages.mark(in.SyncID, in.Page, in.Pages, in.LastPage)
+			res, err = s.Store.SyncPageFromNetQuasar(r.Context(), list, in.SyncID, complete, cfg.DisableMissingSync)
+			if in.LastPage && !complete {
+				res.Errors = append(res.Errors, "faltou algum lote desta sincronização: ninguém foi desativado")
+			}
 		}
 	default:
 		// evento novo do NetQuasar que o Quasar Logs ainda não usa: responde 200 para não gerar novas tentativas
@@ -267,4 +272,49 @@ func summarize(res store.SyncResult) string {
 	}
 	parts = append(parts, res.Errors...)
 	return strings.Join(parts, "; ")
+}
+
+// syncTracker lembra quais lotes de cada sync_id chegaram (a fila do NetQuasar fica só em memória e pode perder
+// entregas). Só com todos os lotes o último pode desativar quem não veio.
+type syncTracker struct {
+	mu    sync.Mutex
+	pages map[string]*syncSeen
+}
+
+type syncSeen struct {
+	got  map[int]bool
+	seen time.Time
+}
+
+func (t *syncTracker) mark(id string, page, pages int, last bool) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.pages == nil {
+		t.pages = map[string]*syncSeen{}
+	}
+	for k, v := range t.pages { // esquece sincronizações antigas
+		if time.Since(v.seen) > 2*time.Hour {
+			delete(t.pages, k)
+		}
+	}
+	e := t.pages[id]
+	if e == nil {
+		e = &syncSeen{got: map[int]bool{}}
+		t.pages[id] = e
+	}
+	e.seen = time.Now()
+	e.got[page] = true
+	if !last {
+		return false
+	}
+	if pages <= 0 { // remetente antigo, sem total de lotes: não dá para conferir
+		return true
+	}
+	for p := 1; p <= pages; p++ {
+		if !e.got[p] {
+			return false
+		}
+	}
+	delete(t.pages, id)
+	return true
 }

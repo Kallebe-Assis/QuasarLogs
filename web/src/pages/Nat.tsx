@@ -1,12 +1,12 @@
 import { FormEvent, useEffect, useState } from "react";
-import { ArrowLeftRight, Download, PauseCircle, RefreshCw, Save, Search } from "lucide-react";
-import { api, fmtBytes, fmtDateTime, fmtNumber, getTimezone, isoToZonedInput, NatRow, NatSettings, NatStatus, zonedInputToISO } from "../api";
+import { ArrowLeftRight, ArrowRight, ChevronDown, ChevronRight, Download, PauseCircle, RefreshCw, Save, Search } from "lucide-react";
+import { api, Device, fmtBytes, fmtDateTime, fmtNumber, getTimezone, isoToZonedInput, NatPair, NatRow, NatSettings, NatStatus, zonedInputToISO } from "../api";
 import { Alert, Field, LoadBar, Loading, Spinner, useIsAdmin, useLoad, useToast } from "../components/ui";
 
-// Consulta de NAT (CGNAT): quem usava um IP público + porta num horário (Marco Civil), ou por onde um IP privado saiu.
-// Os logs de NAT por conexão chegam agrupados: uma linha por (IP privado, IP público) a cada poucos minutos,
-// com a lista das portas públicas usadas. A busca é exata: a porta precisa estar na lista e o horário dentro
-// do intervalo primeira–última conexão.
+// Consulta de NAT (CGNAT): por onde cada IP privado saiu (IP público) e em qual equipamento. Serve para ofícios
+// (Marco Civil: quem usava um IP público + porta num horário) e para o dia a dia (por onde o cliente está saindo).
+// Os logs de NAT por conexão chegam agrupados; a tela mostra um resumo por equipamento + IP privado + IP público,
+// e ao abrir a linha mostra os intervalos com as portas usadas. A busca por porta é exata.
 
 const MARGINS = [
   { v: 1, label: "± 1 min" },
@@ -14,12 +14,14 @@ const MARGINS = [
   { v: 15, label: "± 15 min" },
   { v: 60, label: "± 1 hora" },
   { v: 360, label: "± 6 horas" },
+  { v: 1440, label: "± 24 horas" },
 ];
 
-type Form = { public_ip: string; port: string; private_ip: string; at: string; margin: number };
+type Form = { device: string; public_ip: string; port: string; private_ip: string; at: string; margin: number };
 
-function query(f: Form): string {
+function query(f: Form, extra: Record<string, string> = {}): string {
   const p = new URLSearchParams();
+  if (f.device) p.set("device", f.device);
   if (f.public_ip.trim()) p.set("public_ip", f.public_ip.trim());
   if (f.port.trim()) p.set("port", f.port.trim());
   if (f.private_ip.trim()) p.set("private_ip", f.private_ip.trim());
@@ -27,19 +29,24 @@ function query(f: Form): string {
   const m = f.margin * 60e3;
   p.set("from", new Date(at - m).toISOString());
   p.set("to", new Date(Math.min(at + m, Date.now() + 60e3)).toISOString());
+  for (const [k, v] of Object.entries(extra)) p.set(k, v);
   return p.toString();
 }
+
+const pairKey = (p: NatPair) => `${p.device_id ?? p.source_ip}|${p.private_ip}|${p.public_ip}`;
 
 export default function Nat() {
   const toast = useToast();
   const isAdmin = useIsAdmin();
   const status = useLoad(() => api.get<NatStatus>("/nat/status"));
-  const [f, setF] = useState<Form>({ public_ip: "", port: "", private_ip: "", at: isoToZonedInput(new Date().toISOString()), margin: 5 });
-  const [items, setItems] = useState<NatRow[] | null>(null);
+  const devices = useLoad(() => api.get<Device[]>("/devices"));
+  const [f, setF] = useState<Form>({ device: "", public_ip: "", port: "", private_ip: "", at: isoToZonedInput(new Date().toISOString()), margin: 15 });
+  const [items, setItems] = useState<NatPair[] | null>(null);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const [took, setTook] = useState<number | null>(null);
   const [asked, setAsked] = useState<Form | null>(null);
+  const [open, setOpen] = useState<string | null>(null);
 
   useEffect(() => {
     const t = setInterval(status.reload, 15000);
@@ -50,19 +57,15 @@ export default function Nat() {
   const set = (k: keyof Form) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) =>
     setF({ ...f, [k]: k === "margin" ? Number(e.target.value) : e.target.value });
 
-  const submit = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!f.public_ip.trim() && !f.private_ip.trim()) {
-      setErr("Informe o IP público (com a porta, se tiver) ou o IP privado.");
-      return;
-    }
+  const run = async (q: Form) => {
     setBusy(true);
     setErr("");
+    setOpen(null);
     try {
-      const r = await api.get<{ items: NatRow[]; took_ms: number }>("/nat?" + query(f));
+      const r = await api.get<{ items: NatPair[]; took_ms: number }>("/nat?" + query(q, { group: "1" }));
       setItems(r.items);
       setTook(r.took_ms);
-      setAsked({ ...f });
+      setAsked({ ...q });
     } catch (e: any) {
       setErr(e.message);
       toast("err", e.message);
@@ -70,40 +73,68 @@ export default function Nat() {
       setBusy(false);
     }
   };
+  // sem mexer na data, «Buscar» usa o horário de agora (não o de quando a tela abriu)
+  const [atTouched, setAtTouched] = useState(false);
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    const q = atTouched ? f : { ...f, at: isoToZonedInput(new Date().toISOString()) };
+    if (q !== f) setF(q);
+    run(q);
+  };
+  // ao abrir: o que saiu nos últimos 15 minutos
+  useEffect(() => {
+    run(f);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
-  const port = asked?.port.trim() ? Number(asked.port) : 0;
+  // equipamentos que mandam NAT primeiro; os outros depois
+  const devList = (devices.data ?? []).slice().sort((a, b) => a.name.localeCompare(b.name));
+  const filtered = !!asked && !!(asked.public_ip.trim() || asked.private_ip.trim() || asked.port.trim() || asked.device);
 
   return (
     <div className="page">
       <div className="page-head">
         <div>
           <h1>
-            <ArrowLeftRight size={20} style={{ verticalAlign: "-3px" }} /> NAT (CGNAT)
+            <ArrowLeftRight size={18} style={{ verticalAlign: "-3px" }} /> NAT (CGNAT)
           </h1>
-          <p>Quem usava um IP público e porta num horário (ofícios / Marco Civil), ou por onde um IP privado saiu.</p>
+          <p>Por onde cada IP privado está saindo (IP público) e em qual equipamento. Para ofícios: IP público + porta + horário.</p>
         </div>
         <button className="btn" onClick={status.reload} disabled={status.loading}>
-          <RefreshCw size={15} className={status.loading ? "spin" : ""} /> Atualizar
+          <RefreshCw size={14} className={status.loading ? "spin" : ""} /> Atualizar
         </button>
       </div>
 
       {status.data?.stats.paused && (
         <Alert kind="bad">
-          <PauseCircle size={15} style={{ verticalAlign: "-3px" }} /> A gravação do NAT está <b>pausada</b>: {status.data.stats.pause_reason}
+          <PauseCircle size={14} style={{ verticalAlign: "-3px" }} /> A gravação do NAT está <b>pausada</b>: {status.data.stats.pause_reason}
           {status.data.stats.paused_since && <> (desde {fmtDateTime(status.data.stats.paused_since)})</>}. Os outros logs continuam sendo gravados.
         </Alert>
       )}
 
       <form className="card" onSubmit={submit}>
-        <div className="filters">
+        <div className="filters nat-filters">
+          <Field label="Equipamento">
+            <select value={f.device} onChange={set("device")}>
+              <option value="">Todos</option>
+              {devList.map((d) => (
+                <option key={d.id} value={d.id}>
+                  {d.name} ({d.ip})
+                </option>
+              ))}
+            </select>
+          </Field>
+          <Field label="IP privado">
+            <input value={f.private_ip} onChange={set("private_ip")} placeholder="ex.: 100.64.16.198 ou 100.64.0.0/10" />
+          </Field>
           <Field label="IP público">
             <input value={f.public_ip} onChange={set("public_ip")} placeholder="ex.: 45.235.86.140" />
           </Field>
-          <Field label="Porta">
+          <Field label="Porta pública">
             <input value={f.port} onChange={set("port")} placeholder="ex.: 26866" inputMode="numeric" />
           </Field>
           <Field label={`Data e hora (${getTimezone()})`}>
-            <input type="datetime-local" step={1} value={f.at} onChange={set("at")} />
+            <input type="datetime-local" step={1} value={f.at} onChange={(e) => (setAtTouched(true), set("at")(e))} />
           </Field>
           <Field label="Margem">
             <select value={f.margin} onChange={set("margin")}>
@@ -114,22 +145,32 @@ export default function Nat() {
               ))}
             </select>
           </Field>
-          <Field label="IP privado (opcional)">
-            <input value={f.private_ip} onChange={set("private_ip")} placeholder="ex.: 100.64.16.198" />
-          </Field>
         </div>
         <div className="btn-row" style={{ marginTop: 10 }}>
           <button className="btn primary" type="submit" disabled={busy}>
             {busy ? <Spinner size={14} /> : <Search size={14} />} Buscar
           </button>
+          <button
+            className="btn"
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              const nf = { ...f, device: "", public_ip: "", port: "", private_ip: "", at: isoToZonedInput(new Date().toISOString()), margin: 15 };
+              setF(nf);
+              setAtTouched(false);
+              run(nf);
+            }}
+          >
+            Limpar
+          </button>
           {asked && items && items.length > 0 && (
-            <a className="btn" href={"/api/v1/nat/export?" + query(asked)}>
+            <a className="btn" href={"/api/v1/nat/export?" + query(asked)} title="Detalhado: intervalos e portas de cada saída">
               <Download size={14} /> CSV
             </a>
           )}
           {took !== null && items && (
             <span className="hint">
-              {fmtNumber(items.length)} resultado(s) · consulta em {took} ms
+              {fmtNumber(items.length)} saída(s){items.length >= 500 ? " (mostrando as 500 mais recentes: refine a busca)" : ""} · {took} ms
             </span>
           )}
         </div>
@@ -142,45 +183,61 @@ export default function Nat() {
         </div>
       )}
       {items && (
-        <div className="card" style={{ position: "relative" }}>
+        <div className="card nat-card" style={{ position: "relative" }}>
           <LoadBar active={busy} />
           {items.length === 0 ? (
             <p className="hint">
-              Nada encontrado nesse período. Confira o horário (o equipamento e o Quasar Logs precisam estar com o relógio certo) e tente uma margem
-              maior.
+              {filtered
+                ? "Nada encontrado nesse período. Confira o horário (o equipamento e o Quasar Logs precisam estar com o relógio certo) e tente uma margem maior."
+                : "Nenhum log de NAT nesse período. Confira em Configuração do NAT (abaixo) se o modo está em «Agrupar» e se o equipamento manda os logs de NAT por conexão."}
             </p>
           ) : (
-            <div className="table-wrap" style={{ maxHeight: 560, overflow: "auto" }}>
-              <table className="tbl">
+            <div className="table-wrap" style={{ maxHeight: 620, overflow: "auto" }}>
+              <table className="tbl nat-tbl">
                 <thead>
                   <tr>
-                    <th>Primeira conexão</th>
-                    <th>Última conexão</th>
-                    <th>IP privado</th>
-                    <th>IP público</th>
-                    <th>Portas</th>
-                    <th>Protocolos</th>
-                    <th className="right">Eventos</th>
+                    <th style={{ width: 28 }} />
                     <th>Equipamento</th>
+                    <th>IP privado</th>
+                    <th />
+                    <th>IP público (saída)</th>
+                    <th>Período</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {items.map((r) => (
-                    <tr key={r.id}>
-                      <td>{fmtDateTime(r.first)}</td>
-                      <td>{fmtDateTime(r.last)}</td>
-                      <td>
-                        <b className="mono">{r.private_ip}</b>
-                      </td>
-                      <td className="mono">{r.public_ip}</td>
-                      <td>
-                        <Ports r={r} port={port} />
-                      </td>
-                      <td>{r.protocols || "—"}</td>
-                      <td className="right">{fmtNumber(r.hits)}</td>
-                      <td>{r.device_name || r.source_ip}</td>
-                    </tr>
-                  ))}
+                  {items.map((p) => {
+                    const k = pairKey(p);
+                    const isOpen = open === k;
+                    return [
+                      <tr key={k} className={`clickable ${isOpen ? "open" : ""}`} onClick={() => setOpen(isOpen ? null : k)}>
+                        <td className="hint">{isOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}</td>
+                        <td>
+                          <b>{p.device_name || "Não cadastrado"}</b>
+                          <div className="hint mono">{p.source_ip}</div>
+                        </td>
+                        <td>
+                          <b className="mono">{p.private_ip}</b>
+                        </td>
+                        <td className="hint">
+                          <ArrowRight size={14} />
+                        </td>
+                        <td>
+                          <b className="mono">{p.public_ip}</b>
+                        </td>
+                        <td className="hint nowrap">
+                          {fmtDateTime(p.first)} → {fmtDateTime(p.last)}
+                        </td>
+                      </tr>,
+                      isOpen && asked && (
+                        <tr key={k + "-d"} className="nat-detail-row">
+                          <td />
+                          <td colSpan={5}>
+                            <PairDetail pair={p} base={asked} />
+                          </td>
+                        </tr>
+                      ),
+                    ];
+                  })}
                 </tbody>
               </table>
             </div>
@@ -190,6 +247,48 @@ export default function Nat() {
 
       {status.data ? <StatusCard s={status.data} /> : status.error ? <Alert kind="bad">{status.error}</Alert> : <Loading />}
       {isAdmin && status.data && <SettingsCard initial={status.data.settings} onSaved={status.reload} />}
+    </div>
+  );
+}
+
+// PairDetail: os intervalos (com portas e protocolos) dessa saída, no mesmo período e porta da busca.
+function PairDetail({ pair, base }: { pair: NatPair; base: Form }) {
+  const q: Form = { ...base, private_ip: pair.private_ip, public_ip: pair.public_ip, device: pair.device_id ? String(pair.device_id) : base.device };
+  const { data, error } = useLoad(() => api.get<{ items: NatRow[] }>("/nat?" + query(q)));
+  const port = base.port.trim() ? Number(base.port) : 0;
+  if (error) return <Alert kind="bad">{error}</Alert>;
+  if (!data) return <Loading label="Carregando os intervalos…" />;
+  const rows = pair.device_id ? data.items : data.items.filter((r) => r.source_ip === pair.source_ip);
+  return (
+    <div className="nat-detail">
+      <div className="hint">
+        {fmtNumber(pair.hits)} conexão(ões) em {fmtNumber(rows.length)} intervalo(s)
+        {rows.length >= 500 && " · mostrando os 500 mais recentes; o CSV traz até 2.000"}
+      </div>
+      <table className="tbl compact">
+        <thead>
+          <tr>
+            <th>Primeira conexão</th>
+            <th>Última conexão</th>
+            <th>Portas públicas</th>
+            <th>Protocolos</th>
+            <th className="right">Conexões</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((r) => (
+            <tr key={r.id}>
+              <td>{fmtDateTime(r.first)}</td>
+              <td>{fmtDateTime(r.last)}</td>
+              <td>
+                <Ports r={r} port={port} />
+              </td>
+              <td>{r.protocols || "—"}</td>
+              <td className="right">{fmtNumber(r.hits)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
     </div>
   );
 }

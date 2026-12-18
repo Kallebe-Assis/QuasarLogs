@@ -47,6 +47,10 @@ func (s *Server) natFilter(r *http.Request) (store.NatFilter, error) {
 	if v := q.Get("limit"); v != "" {
 		f.Limit, _ = strconv.Atoi(v)
 	}
+	// sem IP nem porta a busca percorre tudo do período: limita a 24 h para não varrer meses de NAT
+	if f.PublicIP == "" && f.PrivateIP == "" && f.Port == 0 && f.To.Sub(f.From) > 24*time.Hour {
+		return f, fmt.Errorf("sem IP nem porta, o período pode ter no máximo 24 horas")
+	}
 	// um grupo dura no máximo a janela (até 60 min) + a folga da gravação; o índice (ip, received_at) mantém
 	// a busca rápida mesmo com essa folga, e last_at >= From deixa o resultado exato
 	f.Slack = 62 * time.Minute
@@ -60,7 +64,16 @@ func (s *Server) natSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	start := time.Now()
-	list, err := s.Store.SearchNat(r.Context(), f)
+	var list any
+	n := 0
+	if r.URL.Query().Get("group") == "1" {
+		// resumo: um por equipamento + IP privado + IP público
+		pairs, e := s.Store.SearchNatPairs(r.Context(), f)
+		list, n, err = pairs, len(pairs), e
+	} else {
+		rows, e := s.Store.SearchNat(r.Context(), f)
+		list, n, err = rows, len(rows), e
+	}
 	if err != nil {
 		if strings.Contains(err.Error(), "inválid") || strings.Contains(err.Error(), "informe") || strings.Contains(err.Error(), "precisa") {
 			writeErr(w, 400, err.Error())
@@ -69,8 +82,11 @@ func (s *Server) natSearch(w http.ResponseWriter, r *http.Request) {
 		serverErr(w, err)
 		return
 	}
-	s.record(r, "nat.consultou", map[string]any{"ip_publico": f.PublicIP, "porta": f.Port, "ip_privado": f.PrivateIP,
-		"de": f.From, "ate": f.To, "resultados": len(list)})
+	// só registra na auditoria as consultas de verdade (com IP), não a lista que abre com a tela
+	if f.PublicIP != "" || f.PrivateIP != "" {
+		s.record(r, "nat.consultou", map[string]any{"ip_publico": f.PublicIP, "porta": f.Port, "ip_privado": f.PrivateIP,
+			"de": f.From, "ate": f.To, "resultados": n})
+	}
 	writeJSON(w, 200, map[string]any{"items": list, "took_ms": time.Since(start).Milliseconds()})
 }
 
@@ -82,6 +98,10 @@ func (s *Server) natExport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.Limit = 2000
+	if !s.acquireExport(w) {
+		return
+	}
+	defer func() { <-s.exportSem }()
 	list, err := s.Store.SearchNat(r.Context(), f)
 	if err != nil {
 		writeErr(w, 400, err.Error())

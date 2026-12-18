@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -89,7 +90,10 @@ func ServiceActive(ctx context.Context, name string) string {
 // RsyslogConfig gera o arquivo do rsyslog para as portas configuradas. As entradas usam um
 // ruleset próprio, então os logs locais do contêiner continuam indo para /var/log normalmente.
 func (s *System) RsyslogConfig(cfg settings.Syslog) string {
-	host, port, _ := strings.Cut(s.IngestAddr, ":")
+	host, port, err := net.SplitHostPort(s.IngestAddr)
+	if err != nil {
+		host, port = "127.0.0.1", "10514"
+	}
 	if host == "" || host == "0.0.0.0" {
 		host = "127.0.0.1"
 	}
@@ -110,7 +114,7 @@ func (s *System) RsyslogConfig(cfg settings.Syslog) string {
 ruleset(name="quasarlogs") {
   action(type="omfwd" target="` + host + `" port="` + port + `" protocol="tcp"
          template="QuasarLogsJSON"
-         queue.type="LinkedList" queue.size="200000"
+         queue.type="LinkedList" queue.size="200000" queue.dequeueBatchSize="1000"
          queue.filename="quasarlogs_fila" queue.maxDiskSpace="2g"
          queue.saveOnShutdown="on"
          action.resumeRetryCount="-1" action.resumeInterval="5")
@@ -118,7 +122,7 @@ ruleset(name="quasarlogs") {
 }
 `)
 	if cfg.UDPEnabled {
-		fmt.Fprintf(&b, "\nmodule(load=\"imudp\")\ninput(type=\"imudp\" port=\"%d\" ruleset=\"quasarlogs\")\n", cfg.UDPPort)
+		fmt.Fprintf(&b, "\nmodule(load=\"imudp\")\ninput(type=\"imudp\" port=\"%d\" ruleset=\"quasarlogs\" rcvbufSize=\"4m\")\n", cfg.UDPPort)
 	}
 	if cfg.TCPEnabled {
 		fmt.Fprintf(&b, "\nmodule(load=\"imtcp\")\ninput(type=\"imtcp\" port=\"%d\" ruleset=\"quasarlogs\")\n", cfg.TCPPort)

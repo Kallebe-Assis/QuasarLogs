@@ -20,6 +20,7 @@ type Config struct {
 	TrustProxy  bool   // QL_TRUST_PROXY: aceita X-Forwarded-For / X-Forwarded-Proto
 	Dev         bool   // QL_DEV: modo desenvolvimento (Windows, sem helper)
 	UpdateRepo  string // QL_UPDATE_REPO: repositório do GitHub de onde vêm as atualizações (padrão Kallebe-Assis/QuasarLogs)
+	UpdateDir   string // QL_UPDATE_DIR: onde o helper (root) grava o andamento da atualização
 }
 
 // Load lê as variáveis de ambiente. Se existir um arquivo .env no diretório atual
@@ -38,6 +39,7 @@ func Load() Config {
 		TrustProxy:  envBool("QL_TRUST_PROXY", false),
 		Dev:         envBool("QL_DEV", false),
 		UpdateRepo:  env("QL_UPDATE_REPO", ""),
+		UpdateDir:   env("QL_UPDATE_DIR", "/var/lib/quasarlogs-root/update"),
 	}
 	return c
 }

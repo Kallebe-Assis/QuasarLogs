@@ -7,6 +7,9 @@
 
 APP=/opt/quasarlogs
 DATA=/var/lib/quasarlogs
+ROOTST=/var/lib/quasarlogs-root   # só o root altera: cópias de segurança, desfazer de rede/porta, atualização
+BACKUPS=$ROOTST/backups
+BOOTUNIT=/etc/systemd/system/quasarlogs-boot-check.service
 ETC=/etc/quasarlogs
 ENVF=$ETC/quasarlogs.env
 RSYSLOG_CONF=/etc/rsyslog.d/10-quasarlogs.conf
@@ -184,11 +187,11 @@ precheck_sistema() {
   else aviso "relógio sem sincronização NTP confirmada (no LXC vale o relógio do Proxmox; o webhook tolera 5 min)"; fi
 }
 
+# precheck_internet: só é chamada quando falta algum pacote. Sem DNS/internet não interrompe aqui (pode haver um
+# proxy do apt ou espelho local): quem decide é o apt-get update logo depois.
 precheck_internet() {
   if getent hosts deb.debian.org >/dev/null 2>&1; then ok "DNS resolve deb.debian.org"
-  else abortar "sem DNS: não resolvo deb.debian.org (confira a rede/DNS do contêiner)"; fi
-  if timeout 6 bash -c 'exec 3<>/dev/tcp/deb.debian.org/80' 2>/dev/null; then ok "acesso à internet (repositório Debian)"
-  else abortar "sem acesso ao repositório Debian (porta 80); o apt precisa dele"; fi
+  else aviso "não resolvo deb.debian.org (sem internet?): o apt só funciona com proxy ou espelho local"; fi
   if pgrep -x 'apt-get|apt|dpkg|unattended-upgr' >/dev/null 2>&1; then
     aviso "outro processo do apt está rodando; aguardando até 2 min"
     local i; for i in $(seq 1 120); do pgrep -x 'apt-get|apt|dpkg|unattended-upgr' >/dev/null 2>&1 || break; sleep 1; done
@@ -301,6 +304,9 @@ verificar_fluxo() {
     ok "mensagem chegou ao banco em ~${i}s (coleta funcionando)"
     FLUXO_OK=1
     psql "$url" -qtAXc "delete from unknown_sources where ip='127.0.0.1' and last_message like '%$marca%'" >/dev/null 2>&1
+    # se 127.0.0.1 for um equipamento autorizado, a mensagem foi para a tabela de logs: apaga também (cron/Zabbix
+    # rodando a verificação toda hora não pode encher os logs de testes)
+    psql "$url" -qtAXc "delete from logs where received_at > now() - interval '10 minutes' and program='quasarlogs-teste' and message like '%$marca%'" >/dev/null 2>&1
   else
     erro "a mensagem de teste não chegou ao banco em 30s (veja rsyslog e journalctl -u quasarlogs)"
     return 1
@@ -326,4 +332,18 @@ verificar_recursos() {
   if [[ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" == yes ]]; then ok "relógio sincronizado"; else aviso "relógio sem NTP confirmado"; fi
   local oom; oom="$(journalctl -k --since '-24h' --no-pager -q 2>/dev/null | grep -ci 'out of memory')"
   [[ "${oom:-0}" -eq 0 ]] && ok "nenhum 'out of memory' nas últimas 24 h" || aviso "$oom ocorrência(s) de falta de memória nas últimas 24 h"
+}
+
+# migra_pastas_antigas: versões até 0.2.0 guardavam cópias, desfazer e atualização dentro de /var/lib/quasarlogs
+# (pasta do serviço). O que era do root sai de lá: os dumps de configuração vão para $BACKUPS; o resto é apagado
+# (não dá para confiar em arquivos que o serviço podia alterar).
+migra_pastas_antigas() {
+  local d=$DATA/backups
+  if [[ -d "$d" && ! -L "$d" ]]; then
+    find "$d" -maxdepth 1 -type f -name 'config-*.sql.gz' -exec install -m 0600 -o root -g root {} "$BACKUPS/" \; 2>/dev/null
+    rm -rf "$d"
+    info "cópias antigas movidas para $BACKUPS"
+  fi
+  rm -rf "$DATA/net-backup" "$DATA/port-backup" "$DATA/update" 2>/dev/null
+  return 0
 }

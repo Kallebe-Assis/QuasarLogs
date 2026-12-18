@@ -1,0 +1,14 @@
+[Unit]
+Description=Quasar Logs: desfaz troca de rede/porta que ficou sem confirmar antes do reinício
+# o timer de 2 minutos não sobrevive a um reboot; sem isto uma rede errada ficaria para sempre
+DefaultDependencies=no
+After=local-fs.target
+Before=network-pre.target quasarlogs.service
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/quasarlogs/bin/ql-helper boot-check
+
+[Install]
+WantedBy=multi-user.target

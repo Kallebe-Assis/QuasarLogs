@@ -59,6 +59,11 @@ func (u *User) CheckPassword(pw string) bool {
 	return bcrypt.CompareHashAndPassword([]byte(u.hash), []byte(pw)) == nil
 }
 
+var dummyHash, _ = bcrypt.GenerateFromPassword([]byte("quasar-logs-dummy"), 11)
+
+// DummyPasswordCheck gasta o mesmo tempo de uma conferência de senha de verdade.
+func DummyPasswordCheck(pw string) { bcrypt.CompareHashAndPassword(dummyHash, []byte(pw)) }
+
 func HashPassword(pw string) (string, error) {
 	b, err := bcrypt.GenerateFromPassword([]byte(pw), 11)
 	return string(b), err
@@ -99,6 +104,11 @@ func (s *Store) CreateUser(ctx context.Context, username, name, password, role s
 	h, err := HashPassword(password)
 	if err != nil {
 		return nil, err
+	}
+	var exists bool // o login ignora maiúsculas: «Admin» e «admin» seriam o mesmo usuário
+	s.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM users WHERE lower(username)=lower($1))`, strings.TrimSpace(username)).Scan(&exists)
+	if exists {
+		return nil, ErrDuplicate
 	}
 	u, err := scanUser(s.Pool.QueryRow(ctx, `INSERT INTO users(username, name, password_hash, role) VALUES($1,$2,$3,$4) RETURNING `+userCols,
 		strings.TrimSpace(username), strings.TrimSpace(name), h, role))
@@ -442,10 +452,11 @@ func (s *Store) UpsertFromNetQuasar(ctx context.Context, list []SyncDevice, full
 
 // SyncPageFromNetQuasar grava um lote da sincronização completa do NetQuasar (devices.sync, em lotes de 200 com
 // o mesmo sync_id). No último lote, com disableMissing, desativa os equipamentos do NetQuasar que não vieram em
-// nenhum lote desse sync_id.
-func (s *Store) SyncPageFromNetQuasar(ctx context.Context, list []SyncDevice, syncID string, lastPage, disableMissing bool) (SyncResult, error) {
+// nenhum lote desse sync_id. complete = chegou o último lote E todos os lotes desse sync_id chegaram (um lote perdido
+// não pode desativar equipamentos de verdade).
+func (s *Store) SyncPageFromNetQuasar(ctx context.Context, list []SyncDevice, syncID string, complete, disableMissing bool) (SyncResult, error) {
 	res, err := s.syncNetQuasar(ctx, list, syncID, false)
-	if err != nil || !lastPage || !disableMissing || syncID == "" {
+	if err != nil || !complete || !disableMissing || syncID == "" {
 		return res, err
 	}
 	t, err := s.Pool.Exec(ctx, `UPDATE devices SET enabled=false, updated_at=now()
@@ -509,7 +520,8 @@ func (s *Store) syncNetQuasar(ctx context.Context, list []SyncDevice, syncID str
 			return res, err
 		}
 	}
-	if disableMissing {
+	// lista vazia (NetQuasar novo ou mal configurado) nunca desativa todo mundo
+	if disableMissing && len(seen) > 0 {
 		t, err := tx.Exec(ctx, `UPDATE devices SET enabled=false, updated_at=now()
 			WHERE source='netquasar' AND enabled AND NOT (external_id = ANY($1))`, seen)
 		if err != nil {

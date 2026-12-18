@@ -77,18 +77,26 @@ func main() {
 		log.Fatalf("configurações: %v", err)
 	}
 
-	ing := ingest.New(pool, cfg.IngestAddr, cfg.DataDir)
+	// pool separado para quem grava (ingestão, NAT, manutenção): consultas e exportações pesadas na interface
+	// não podem tomar todas as conexões e travar a gravação dos logs
+	wpool, err := db.ConnectN(ctx, cfg.DatabaseURL, 5)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer wpool.Close()
+
+	ing := ingest.New(wpool, cfg.IngestAddr, cfg.DataDir)
 	ing.SetWhitelistEnabled(sm.Get().Syslog.WhitelistEnabled)
 
 	auditFn := func(c context.Context, action string, detail map[string]any) {
 		st.Audit(c, nil, "sistema", action, detail, "")
 	}
 	// NAT por conexão (CGNAT): agrupado em nat_sessions em vez de uma linha por conexão
-	natAgg := nat.New(pool, cfg.DataDir, auditFn)
+	natAgg := nat.New(wpool, cfg.DataDir, auditFn)
 	natAgg.Configure(sm.Get().Nat.Mode, sm.Get().Nat.WindowMinutes)
 	ing.SetNat(natAgg)
 
-	mw := maint.New(pool, sm, cfg.DiskPath, auditFn)
+	mw := maint.New(wpool, sm, cfg.DiskPath, auditFn)
 	mw.SetNat(natAgg)
 	mw.RunOnce(ctx) // cria as partições antes de começar a gravar
 
@@ -121,11 +129,13 @@ func main() {
 	lic.Start(ctx)
 
 	// procura versões novas no GitHub (1 min depois de subir e a cada 12 h)
-	upd := update.New(cfg.UpdateRepo, cfg.DataDir)
+	upd := update.New(cfg.UpdateRepo, cfg.UpdateDir)
 	upd.Start(ctx)
 
 	srv := &api.Server{Cfg: cfg, Pool: pool, Store: st, Settings: sm, Ingest: ing, Maint: mw, Nat: natAgg, Sys: sys, Web: web.FS(), License: lic, Update: upd}
-	httpSrv := &http.Server{Addr: cfg.HTTPAddr, Handler: srv.Router(), ReadHeaderTimeout: 15 * time.Second}
+	// sem WriteTimeout: as exportações de CSV podem levar minutos
+	httpSrv := &http.Server{Addr: cfg.HTTPAddr, Handler: srv.Router(), ReadHeaderTimeout: 15 * time.Second,
+		ReadTimeout: 60 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 64 << 10}
 	go srv.RunNetQuasarPull(ctx) // importação periódica do NetQuasar (export.json), se configurada
 	go func() {
 		log.Printf("interface web em %s", cfg.HTTPAddr)
@@ -142,7 +152,7 @@ func main() {
 	httpSrv.Shutdown(shut)
 	select {
 	case <-ingestDone:
-	case <-time.After(20 * time.Second):
+	case <-time.After(40 * time.Second): // pior caso: lotes na fila, cada um com 5 s de tentativa antes de ir para o arquivo
 		log.Printf("ingest não terminou a tempo")
 	}
 	natStop()

@@ -73,7 +73,7 @@ type State struct {
 
 type Checker struct {
 	Repo   string
-	RunDir string // /var/lib/quasarlogs/update (gravado pelo helper)
+	RunDir string // /var/lib/quasarlogs-root/update (gravado pelo helper, que é root; o serviço só lê)
 	client *http.Client
 	api    string // https://api.github.com (trocado nos testes)
 
@@ -83,11 +83,11 @@ type Checker struct {
 	lastErr   string
 }
 
-func New(repo, dataDir string) *Checker {
+func New(repo, runDir string) *Checker {
 	if strings.TrimSpace(repo) == "" {
 		repo = DefaultRepo
 	}
-	return &Checker{Repo: repo, RunDir: filepath.Join(dataDir, "update"), client: &http.Client{Timeout: 20 * time.Second}, api: "https://api.github.com"}
+	return &Checker{Repo: repo, RunDir: runDir, client: &http.Client{Timeout: 20 * time.Second}, api: "https://api.github.com"}
 }
 
 // Start verifica 1 minuto depois de subir e depois a cada 12 horas.

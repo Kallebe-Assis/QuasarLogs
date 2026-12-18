@@ -85,7 +85,7 @@ export default function App() {
           <Route path="/logs" element={<Logs />} />
           <Route path="/nat" element={<Nat />} />
           <Route path="/equipamentos" element={<Devices />} />
-          <Route path="/configuracoes/*" element={<Settings />} />
+          <Route path="/configuracoes/*" element={meta?.user.role === "admin" ? <Settings /> : <Navigate to="/" replace />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
         </ErrorBoundary>

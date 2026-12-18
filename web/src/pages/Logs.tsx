@@ -1,8 +1,8 @@
 import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Copy, Download, Filter, HelpCircle, Pause, Play, RefreshCw, Search, SlidersHorizontal, X } from "lucide-react";
-import { api, Device, fmtDateTime, fmtNumber, isoToZonedInput, KINDS, LogEntry, SEVERITIES, zonedInputToISO } from "../api";
-import { Alert, Field, Highlight, LoadBar, Loading, SevBadge, Spinner, useLoad, useToast } from "../components/ui";
+import { api, Device, fmtDateTime, fmtNumber, isoToZonedInput, KINDS, copyText, LogEntry, matchText, SEVERITIES, zonedInputToISO } from "../api";
+import { Alert, Field, Highlight, LoadBar, Loading, Modal, SevBadge, Spinner, useLoad, useToast } from "../components/ui";
 
 const PERIODS = [
   { v: "15m", label: "Últimos 15 min", ms: 15 * 60e3 },
@@ -14,7 +14,7 @@ const PERIODS = [
   { v: "custom", label: "Personalizado", ms: 0 },
 ];
 
-// severity: "7" = todas, "<n" = n ou pior, "=n" = somente n
+// severity: "7" = todas, "<n" = n ou pior, "=a,b" = somente essas. device/kind/facility: listas separadas por vírgula.
 type Filters = {
   period: string;
   from: string; // datetime-local, no fuso do sistema
@@ -26,9 +26,15 @@ type Filters = {
   q: string;
   program: string;
   host: string;
+  not_device: string; // esconde estes equipamentos
+  facility: string;
+  any: string; // pelo menos um destes termos
+  not: string; // nenhum destes termos
+  not_program: string;
+  not_host: string;
 };
 
-const EMPTY: Filters = { period: "1h", from: "", to: "", device: "", kind: "", ip: "", severity: "7", q: "", program: "", host: "" };
+const EMPTY: Filters = { period: "1h", from: "", to: "", device: "", kind: "", ip: "", severity: "7", q: "", program: "", host: "", not_device: "", facility: "", any: "", not: "", not_program: "", not_host: "" };
 const KEYS = Object.keys(EMPTY) as (keyof Filters)[];
 const PAGE_SIZES = [50, 100, 200, 500];
 const LIVE_MS = 3000;
@@ -68,6 +74,7 @@ function buildQuery(f: Filters, extra: Record<string, string> = {}): string {
   if (f.q.trim()) p.set("q", f.q.trim());
   if (f.program.trim()) p.set("program", f.program.trim());
   if (f.host.trim()) p.set("host", f.host.trim());
+  for (const k of ["not_device", "facility", "any", "not", "not_program", "not_host"] as const) if (f[k].trim()) p.set(k, f[k].trim());
   for (const [k, v] of Object.entries(extra)) p.set(k, v);
   return p.toString();
 }
@@ -125,15 +132,37 @@ function pageRequest(p: Pos, size: number, total: number | null, capped: boolean
   return { pos: { fromEnd: p.fromEnd, idx }, params };
 }
 
-function sevLabel(v: string): string {
-  if (v === "7") return "Todas";
-  const s = SEVERITIES[+v.slice(1)];
-  return v.startsWith("=") ? `Somente ${s?.label}` : `${s?.label} ou pior`;
+// severity: "7" = todas, "<n" = n ou pior, "=a,b,c" = somente essas
+function sevSet(v: string): Set<number> {
+  if (v.startsWith("<")) return new Set(Array.from({ length: +v.slice(1) + 1 }, (_, i) => i));
+  if (v.startsWith("=")) return new Set(v.slice(1).split(",").map(Number).filter((n) => n >= 0 && n <= 7));
+  return new Set();
+}
+function sevFromSet(s: Set<number>): string {
+  if (s.size === 0 || s.size === 8) return "7";
+  const l = [...s].sort((a, b) => a - b);
+  if (l[0] === 0 && l[l.length - 1] === l.length - 1 && l.length < 8) return `<${l.length - 1}`;
+  return "=" + l.join(",");
 }
 
+function sevLabel(v: string): string {
+  if (v === "7") return "Todas";
+  if (v.startsWith("<")) return `${SEVERITIES[+v.slice(1)]?.label} ou pior`;
+  const l = [...sevSet(v)].sort((a, b) => a - b).map((n) => SEVERITIES[n]?.label);
+  return l.length === 1 ? `Somente ${l[0]}` : l.join(", ");
+}
+
+const FACILITIES = [
+  "kern", "user", "mail", "daemon", "auth", "syslog", "lpr", "news", "uucp", "cron", "authpriv", "ftp",
+  "ntp", "security", "console", "solaris-cron", "local0", "local1", "local2", "local3", "local4", "local5", "local6", "local7",
+];
+
+const list = (s: string) => s.split(",").map((x) => x.trim()).filter(Boolean);
+
 // pesquisa e filtros avançados: quantos filtros (fora a pesquisa e o período) estão preenchidos
+const ADV_KEYS: (keyof Filters)[] = ["device", "not_device", "kind", "ip", "program", "not_program", "host", "not_host", "facility", "any", "not"];
 function advancedCount(f: Filters): number {
-  return (["device", "kind", "ip", "program", "host"] as (keyof Filters)[]).filter((k) => f[k].trim() !== "").length + (f.severity !== "7" ? 1 : 0);
+  return ADV_KEYS.filter((k) => f[k].trim() !== "").length + (f.severity !== "7" ? 1 : 0);
 }
 
 function splitTs(iso: string): [string, string] {
@@ -273,9 +302,10 @@ export default function Logs() {
       const newest = itemsRef.current[0];
       const extra: Record<string, string> = { limit: "500" };
       if (newest) extra.after = cursorOf(newest);
+      const id = reqId.current; // se uma busca nova começar no meio, esta resposta (filtro antigo) é descartada
       try {
-        const r = await api.get<{ items: LogEntry[] }>("/logs?" + buildQuery({ ...cur, period: cur.period === "custom" ? "1h" : cur.period }, extra));
-        if (!stop && r.items.length) {
+        const r = await api.get<{ items: LogEntry[] }>("/logs?" + buildQuery(cur, extra));
+        if (!stop && id === reqId.current && r.items.length) {
           setItems((l) => {
             const seen = new Set(l.map((x) => x.id));
             const novos = r.items.filter((x) => !seen.has(x.id)); // o servidor já devolve do mais novo para o mais antigo
@@ -309,25 +339,34 @@ export default function Logs() {
     setF(nf);
     search(nf);
   };
-  const exportUrl = (format: string) => `/api/v1/logs/export?${buildQuery(applied, { format })}`;
+  // exporta a mesma janela da tela (período relativo fica preso ao fim da última busca)
+  const exportUrl = (format: string) =>
+    `/api/v1/logs/export?${buildQuery(applied, applied.period !== "custom" && snapTo.current ? { format, to: snapTo.current } : { format })}`;
 
   const deviceName = (id: string) => {
     const d = devices.data?.find((x) => String(x.id) === id);
-    return d ? `${d.name} (${d.ip})` : `#${id}`;
+    return d ? d.name : `#${id}`;
   };
+  const names = (v: string) => list(v).map(deviceName).join(", ");
 
   // filtros aplicados, em etiquetas removíveis
   const chips = useMemo(() => {
     const c: { k: keyof Filters; label: string }[] = [];
     if (applied.period === "custom")
       c.push({ k: "period", label: `Período: ${applied.from.replace("T", " ") || "início"} até ${applied.to.replace("T", " ") || "agora"}` });
-    if (applied.device) c.push({ k: "device", label: `Equipamento: ${deviceName(applied.device)}` });
-    if (applied.kind) c.push({ k: "kind", label: `Tipo: ${KINDS[applied.kind] ?? applied.kind}` });
+    if (applied.device) c.push({ k: "device", label: `Equipamento: ${names(applied.device)}` });
+    if (applied.not_device) c.push({ k: "not_device", label: `Sem: ${names(applied.not_device)}` });
+    if (applied.kind) c.push({ k: "kind", label: `Tipo: ${list(applied.kind).map((k) => KINDS[k] ?? k).join(", ")}` });
+    if (applied.facility) c.push({ k: "facility", label: `Facility: ${list(applied.facility).map((n) => FACILITIES[+n] ?? n).join(", ")}` });
     if (applied.severity !== "7") c.push({ k: "severity", label: `Severidade: ${sevLabel(applied.severity)}` });
     if (applied.ip) c.push({ k: "ip", label: `IP: ${applied.ip}` });
     if (applied.q) c.push({ k: "q", label: `Pesquisa: ${applied.q}` });
+    if (applied.any) c.push({ k: "any", label: `Qualquer um: ${applied.any}` });
+    if (applied.not) c.push({ k: "not", label: `Não contém: ${applied.not}` });
     if (applied.program) c.push({ k: "program", label: `Programa: ${applied.program}` });
+    if (applied.not_program) c.push({ k: "not_program", label: `Programa não: ${applied.not_program}` });
     if (applied.host) c.push({ k: "host", label: `Hostname: ${applied.host}` });
+    if (applied.not_host) c.push({ k: "not_host", label: `Hostname não: ${applied.not_host}` });
     return c;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [applied, devices.data]);
@@ -338,12 +377,9 @@ export default function Logs() {
     quick(patch);
   };
 
-  const terms = useMemo(() => highlightTerms(applied.q), [applied.q]);
+  const terms = useMemo(() => [...highlightTerms(applied.q), ...highlightTerms(applied.any)], [applied.q, applied.any]);
   const copy = (text: string) => {
-    navigator.clipboard?.writeText(text).then(
-      () => toast("ok", "Copiado"),
-      () => toast("err", "Não foi possível copiar"),
-    );
+    copyText(text).then((ok) => (ok ? toast("ok", "Copiado") : toast("err", "Não foi possível copiar")));
   };
 
   const adv = advancedCount(f);
@@ -421,7 +457,12 @@ export default function Logs() {
           <p>Tudo o que os equipamentos autorizados enviaram, do mais novo para o mais antigo.</p>
         </div>
         <div className="btn-row">
-          <button className={`btn ${live ? "primary" : ""}`} onClick={() => setLive(!live)} title="Busca o que chegar a cada 3 s, com os mesmos filtros">
+          <button
+            className={`btn ${live ? "primary" : ""}`}
+            onClick={() => setLive(!live)}
+            disabled={!live && applied.period === "custom"}
+            title={applied.period === "custom" ? "O ao vivo só funciona com período relativo (ex.: Última 1 hora)" : "Busca o que chegar a cada 3 s, com os mesmos filtros"}
+          >
             {live ? (
               <span className="live">
                 <span className="pulse" /> Ao vivo <Pause size={14} />
@@ -442,7 +483,7 @@ export default function Logs() {
       </div>
 
       <form className="card searchcard" onSubmit={submit}>
-        <div className="searchbar">
+        <div className="searchbar big">
           <div className="bigsearch">
             {busy ? <Spinner size={18} /> : <Search size={18} />}
             <input ref={qRef} value={f.q} onChange={set("q")} placeholder='Pesquisar nos logs…  ex.: link down -ether1   "frase exata"   (atalho: /)' />
@@ -465,10 +506,10 @@ export default function Logs() {
           <button
             type="button"
             className={`btn iconbtn ${showFilters ? "active" : ""}`}
-            onClick={() => setShowFilters(!showFilters)}
-            title={showFilters ? "Esconder filtros" : "Mostrar filtros"}
+            onClick={() => setShowFilters(true)}
+            title="Filtros detalhados"
           >
-            <SlidersHorizontal size={17} />
+            <SlidersHorizontal size={16} /> <span className="hide-sm">Filtros</span>
             {adv > 0 && <span className="countdot">{adv}</span>}
           </button>
           <button className="btn primary" disabled={busy}>
@@ -497,72 +538,6 @@ export default function Logs() {
           </div>
         )}
 
-        {showFilters && (
-          <div className="filterpanel">
-            <div className="filters">
-              <Field label="Equipamento">
-                <select value={f.device} onChange={setNow("device")}>
-                  <option value="">Todos</option>
-                  {devices.data
-                    ?.slice()
-                    .sort((a, b) => a.name.localeCompare(b.name, "pt-BR"))
-                    .map((d) => (
-                      <option key={d.id} value={d.id}>
-                        {d.name} ({d.ip}){d.enabled ? "" : " — desativado"}
-                      </option>
-                    ))}
-                </select>
-              </Field>
-              <Field label="Tipo">
-                <select value={f.kind} onChange={setNow("kind")}>
-                  <option value="">Todos</option>
-                  {Object.entries(KINDS).map(([k, v]) => (
-                    <option key={k} value={k}>
-                      {v}
-                    </option>
-                  ))}
-                </select>
-              </Field>
-              <Field label="Severidade">
-                <select value={f.severity} onChange={setNow("severity")}>
-                  <option value="7">Todas</option>
-                  <optgroup label="Esta ou mais grave">
-                    {SEVERITIES.slice(0, 7).map((s) => (
-                      <option key={s.n} value={`<${s.n}`}>
-                        {s.label} ou pior
-                      </option>
-                    ))}
-                  </optgroup>
-                  <optgroup label="Somente esta">
-                    {SEVERITIES.map((s) => (
-                      <option key={s.n} value={`=${s.n}`}>
-                        Somente {s.label}
-                      </option>
-                    ))}
-                  </optgroup>
-                </select>
-              </Field>
-              <Field label="IP ou rede">
-                <input value={f.ip} onChange={set("ip")} placeholder="10.0.0.1 ou 10.0.0.0/24" />
-              </Field>
-              <Field label="Programa">
-                <input value={f.program} onChange={set("program")} placeholder="ex.: pppoe" />
-              </Field>
-              <Field label="Hostname">
-                <input value={f.host} onChange={set("host")} />
-              </Field>
-            </div>
-            <div className="btn-row mt">
-              <button className="btn primary" disabled={busy}>
-                {busy ? <Spinner size={14} /> : <Filter size={14} />} Aplicar filtros
-              </button>
-              <button type="button" className="btn ghost" onClick={clear}>
-                <X size={14} /> Limpar tudo
-              </button>
-            </div>
-          </div>
-        )}
-
         {chips.length > 0 && (
           <div className="chips">
             <Filter size={14} className="muted" />
@@ -577,6 +552,19 @@ export default function Logs() {
           </div>
         )}
       </form>
+
+      {showFilters && (
+        <FilterModal
+          initial={f}
+          devices={devices.data ?? []}
+          onClose={() => setShowFilters(false)}
+          onApply={(nf) => {
+            setShowFilters(false);
+            setF(nf);
+            search(nf);
+          }}
+        />
+      )}
 
       {err && (
         <div className="mt">
@@ -679,5 +667,230 @@ export default function Logs() {
         {items.length > 0 && pager}
       </div>
     </div>
+  );
+}
+
+// ---------------- modal de filtros detalhados ----------------
+
+function FilterModal(props: { initial: Filters; devices: Device[]; onClose: () => void; onApply: (f: Filters) => void }) {
+  const [d, setD] = useState<Filters>(props.initial);
+  const [devQ, setDevQ] = useState("");
+  // equipamentos: "só estes" (device) ou "menos estes" (not_device)
+  const [devMode, setDevMode] = useState<"in" | "out">(props.initial.not_device && !props.initial.device ? "out" : "in");
+  const devKey = devMode === "in" ? "device" : "not_device";
+  const selDev = new Set(list(d[devKey]));
+  const sev = sevSet(d.severity);
+  const kinds = new Set(list(d.kind));
+  const facs = new Set(list(d.facility));
+
+  const upd = (patch: Partial<Filters>) => setD((x) => ({ ...x, ...patch }));
+  const txt = (k: keyof Filters) => (e: React.ChangeEvent<HTMLInputElement>) => upd({ [k]: e.target.value });
+  const toggle = (set: Set<string>, v: string) => {
+    const n = new Set(set);
+    n.has(v) ? n.delete(v) : n.add(v);
+    return [...n].join(",");
+  };
+  const switchMode = (m: "in" | "out") => {
+    if (m === devMode) return;
+    // leva a seleção para o outro modo
+    upd(m === "in" ? { device: d.not_device, not_device: "" } : { not_device: d.device, device: "" });
+    setDevMode(m);
+  };
+  const setSev = (s: Set<number>) => upd({ severity: sevFromSet(s) });
+  const toggleSev = (n: number) => {
+    const s = new Set(sev);
+    s.has(n) ? s.delete(n) : s.add(n);
+    setSev(s);
+  };
+  const range = (max: number) => new Set(Array.from({ length: max + 1 }, (_, i) => i));
+
+  const devs = props.devices
+    .slice()
+    .sort((a, b) => a.name.localeCompare(b.name, "pt-BR"))
+    .filter((x) => matchText(devQ, x.name, x.ip, KINDS[x.kind] ?? x.kind));
+  const usedFacs = FACILITIES.map((name, n) => ({ name, n }));
+  const count = advancedCount(d) + (d.q.trim() ? 1 : 0) + (d.period !== EMPTY.period ? 1 : 0);
+  const submit = (e?: FormEvent) => {
+    e?.preventDefault();
+    props.onApply(d);
+  };
+
+  return (
+    <Modal
+      title="Filtros dos logs"
+      width={1040}
+      onClose={props.onClose}
+      footer={
+        <>
+          <span className="hint grow">{count > 0 ? `${count} filtro(s) preenchido(s)` : "Nenhum filtro: mostra tudo do período"}</span>
+          <button type="button" className="btn ghost" onClick={() => setD({ ...EMPTY })}>
+            <X size={14} /> Limpar tudo
+          </button>
+          <button type="button" className="btn" onClick={props.onClose}>
+            Cancelar
+          </button>
+          <button type="button" className="btn primary" onClick={() => submit()}>
+            <Filter size={14} /> Aplicar filtros
+          </button>
+        </>
+      }
+    >
+      <form className="fmodal" onSubmit={submit}>
+        <button type="submit" hidden />
+        {/* Período */}
+        <section className="fsec">
+          <h4>Período</h4>
+          <div className="pills">
+            {PERIODS.map((p) => (
+              <button
+                type="button"
+                key={p.v}
+                className={`pill ${d.period === p.v ? "on" : ""}`}
+                onClick={() => {
+                  const patch: Partial<Filters> = { period: p.v };
+                  if (p.v === "custom" && !d.from) {
+                    patch.from = isoToZonedInput(new Date(Date.now() - 3600e3).toISOString());
+                    patch.to = isoToZonedInput(new Date().toISOString());
+                  }
+                  upd(patch);
+                }}
+              >
+                {p.label}
+              </button>
+            ))}
+          </div>
+          {d.period === "custom" && (
+            <div className="frow mt">
+              <Field label="De">
+                <input type="datetime-local" step={1} value={d.from} onChange={txt("from")} />
+              </Field>
+              <Field label="Até">
+                <input type="datetime-local" step={1} value={d.to} onChange={txt("to")} />
+              </Field>
+            </div>
+          )}
+        </section>
+
+        <div className="fgrid">
+          {/* Equipamentos */}
+          <section className="fsec">
+            <div className="fsec-head">
+              <h4>Equipamentos</h4>
+              <div className="seg">
+                <button type="button" className={devMode === "in" ? "on" : ""} onClick={() => switchMode("in")}>
+                  Só os marcados
+                </button>
+                <button type="button" className={devMode === "out" ? "on" : ""} onClick={() => switchMode("out")}>
+                  Esconder os marcados
+                </button>
+              </div>
+            </div>
+            <input className="fsearch" value={devQ} onChange={(e) => setDevQ(e.target.value)} placeholder="Procurar equipamento por nome, IP ou tipo…" />
+            <div className="checklist">
+              {devs.length === 0 && <span className="hint">Nenhum equipamento.</span>}
+              {devs.map((x) => (
+                <label key={x.id} className={`checkitem ${selDev.has(String(x.id)) ? "on" : ""}`}>
+                  <input type="checkbox" checked={selDev.has(String(x.id))} onChange={() => upd({ [devKey]: toggle(selDev, String(x.id)) })} />
+                  <span className="grow">
+                    {x.name} <span className="hint mono">{x.ip}</span>
+                  </span>
+                  <span className="hint">{KINDS[x.kind] ?? x.kind}</span>
+                  {!x.enabled && <span className="badge muted">desativado</span>}
+                </label>
+              ))}
+            </div>
+            <div className="hint">
+              {selDev.size > 0 ? `${selDev.size} marcado(s) · ` : ""}
+              {selDev.size > 0 && (
+                <button type="button" className="linkbtn" onClick={() => upd({ [devKey]: "" })}>
+                  desmarcar todos
+                </button>
+              )}
+            </div>
+            <h5>Tipo de equipamento</h5>
+            <div className="pills">
+              {Object.entries(KINDS).map(([k, v]) => (
+                <button type="button" key={k} className={`pill ${kinds.has(k) ? "on" : ""}`} onClick={() => upd({ kind: toggle(kinds, k) })}>
+                  {v}
+                </button>
+              ))}
+            </div>
+            <h5>Origem</h5>
+            <div className="frow">
+              <Field label="IP ou rede de origem">
+                <input value={d.ip} onChange={txt("ip")} placeholder="10.0.0.1 ou 10.0.0.0/24" />
+              </Field>
+            </div>
+          </section>
+
+          {/* Severidade */}
+          <section className="fsec">
+            <div className="fsec-head">
+              <h4>Severidade</h4>
+              <div className="seg">
+                <button type="button" onClick={() => setSev(new Set())} className={sev.size === 0 ? "on" : ""}>
+                  Todas
+                </button>
+                <button type="button" onClick={() => setSev(range(3))}>
+                  Erro ou pior
+                </button>
+                <button type="button" onClick={() => setSev(range(4))}>
+                  Aviso ou pior
+                </button>
+              </div>
+            </div>
+            <div className="sevgrid">
+              {SEVERITIES.map((s) => (
+                <label key={s.n} className={`checkitem ${sev.has(s.n) ? "on" : ""}`}>
+                  <input type="checkbox" checked={sev.has(s.n)} onChange={() => toggleSev(s.n)} />
+                  <SevBadge n={s.n} />
+                  <span className="hint">{s.n}</span>
+                </label>
+              ))}
+            </div>
+            <p className="hint">Nenhuma marcada = todas.</p>
+
+            <h5>Facility</h5>
+            <div className="pills small">
+              {usedFacs.map(({ name, n }) => (
+                <button type="button" key={n} className={`pill ${facs.has(String(n)) ? "on" : ""}`} onClick={() => upd({ facility: toggle(facs, String(n)) })} title={`facility ${n}`}>
+                  {name}
+                </button>
+              ))}
+            </div>
+          </section>
+        </div>
+
+        {/* Conteúdo */}
+        <section className="fsec">
+          <h4>Mensagem</h4>
+          <div className="frow three">
+            <Field label="Contém todas estas palavras" hint='Espaço separa palavras; aspas para frase exata ("link down").'>
+              <input value={d.q} onChange={txt("q")} placeholder="ex.: pppoe connection" />
+            </Field>
+            <Field label="Contém pelo menos uma destas" hint="Qualquer uma das palavras já basta.">
+              <input value={d.any} onChange={txt("any")} placeholder="ex.: down failed timeout" />
+            </Field>
+            <Field label="Não contém nenhuma destas" hint="Esconde os logs com qualquer uma delas.">
+              <input value={d.not} onChange={txt("not")} placeholder='ex.: keepalive "dhcp offer"' />
+            </Field>
+          </div>
+          <div className="frow four mt">
+            <Field label="Programa contém">
+              <input value={d.program} onChange={txt("program")} placeholder="ex.: pppoe" />
+            </Field>
+            <Field label="Programa não contém">
+              <input value={d.not_program} onChange={txt("not_program")} placeholder="ex.: dhcp" />
+            </Field>
+            <Field label="Hostname contém">
+              <input value={d.host} onChange={txt("host")} />
+            </Field>
+            <Field label="Hostname não contém">
+              <input value={d.not_host} onChange={txt("not_host")} />
+            </Field>
+          </div>
+        </section>
+      </form>
+    </Modal>
   );
 }

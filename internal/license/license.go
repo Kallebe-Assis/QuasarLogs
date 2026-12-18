@@ -192,11 +192,24 @@ func (m *Manager) Start(ctx context.Context) {
 }
 
 // CheckNow faz um check-in agora (botão «Verificar novamente»).
+// SinceLastCheck diz há quanto tempo foi o último check-in (muito tempo se nunca houve).
+func (m *Manager) SinceLastCheck() time.Duration {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.lastCheck.IsZero() {
+		return time.Hour
+	}
+	return time.Since(m.lastCheck)
+}
+
 func (m *Manager) CheckNow(ctx context.Context) {
 	if !m.enabled || m.fatal != "" {
 		return
 	}
-	m.checkMu.Lock()
+	// já há um check-in em andamento: não empilha outro (vale o resultado dele)
+	if !m.checkMu.TryLock() {
+		return
+	}
 	defer m.checkMu.Unlock()
 	p, err := m.check(ctx)
 	m.mu.Lock()

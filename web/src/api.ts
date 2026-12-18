@@ -366,3 +366,43 @@ export function matchText(q: string, ...fields: unknown[]): boolean {
   const hay = fields.map(norm).join(" \u0001 ");
   return words.every((w) => hay.includes(w));
 }
+
+export interface NatPair {
+  device_id: number | null;
+  device_name: string;
+  source_ip: string;
+  private_ip: string;
+  public_ip: string;
+  first: string;
+  last: string;
+  hits: number;
+  groups: number;
+}
+
+// copyText copia para a área de transferência. Por http://IP (sem HTTPS) o navegador não oferece
+// navigator.clipboard; nesse caso usa o jeito antigo (textarea + execCommand), que funciona em http.
+export async function copyText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    /* tenta o jeito antigo */
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.setAttribute("readonly", "");
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try {
+    ok = document.execCommand("copy");
+  } catch {
+    ok = false;
+  }
+  ta.remove();
+  return ok;
+}

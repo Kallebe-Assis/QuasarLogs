@@ -59,6 +59,7 @@ type Result struct {
 }
 
 type Worker struct {
+	runMu    sync.Mutex // RunOnce (botão e relógio) e natGuard não rodam ao mesmo tempo (CREATE/DROP de partição)
 	pool     *pgxpool.Pool
 	settings *settings.Manager
 	diskPath string
@@ -113,6 +114,8 @@ func (w *Worker) Run(ctx context.Context) {
 }
 
 func (w *Worker) RunOnce(ctx context.Context) Result {
+	w.runMu.Lock()
+	defer w.runMu.Unlock()
 	res := Result{At: time.Now(), Created: []string{}, Dropped: []string{}, DiskDrop: []string{}}
 	var errs []string
 	if c, err := w.ensurePartitions(ctx); err != nil {
@@ -130,7 +133,7 @@ func (w *Worker) RunOnce(ctx context.Context) Result {
 	} else {
 		res.DiskDrop = d
 	}
-	if d := w.natGuard(ctx); len(d) > 0 {
+	if d := w.natGuardLocked(ctx); len(d) > 0 {
 		res.DiskDrop = append(res.DiskDrop, d...)
 	}
 	w.cleanup(ctx)
@@ -284,7 +287,7 @@ func (w *Worker) applyRetention(ctx context.Context) ([]string, error) {
 				dropped = append(dropped, p.Name)
 			}
 		}
-		w.pool.Exec(ctx, `DELETE FROM nat_sessions_default WHERE received_at < $1`, cut)
+		w.execLog(ctx, `DELETE FROM nat_sessions_default WHERE received_at < $1`, cut)
 	}
 
 	days := cfg.Retention.Days
@@ -306,8 +309,8 @@ func (w *Worker) applyRetention(ctx context.Context) ([]string, error) {
 		}
 	}
 	// a partição padrão só recebe datas fora do esperado; limpa pelo mesmo corte
-	w.pool.Exec(ctx, `DELETE FROM logs_default WHERE received_at < $1`, cutoff)
-	w.pool.Exec(ctx, `DELETE FROM log_stats_hourly WHERE hour < $1`, cutoff)
+	w.execLog(ctx, `DELETE FROM logs_default WHERE received_at < $1`, cutoff)
+	w.execLog(ctx, `DELETE FROM log_stats_hourly WHERE hour < $1`, cutoff)
 	return dropped, nil
 }
 
@@ -369,6 +372,13 @@ func (w *Worker) diskGuard(ctx context.Context) ([]string, error) {
 // (nunca hoje nem ontem); se só hoje e ontem já passam do limite, ou se o disco estiver quase cheio, PAUSA a
 // gravação do NAT (os outros logs continuam). Retoma sozinho quando voltar a caber.
 func (w *Worker) natGuard(ctx context.Context) []string {
+	w.runMu.Lock()
+	defer w.runMu.Unlock()
+	return w.natGuardLocked(ctx)
+}
+
+// natGuardLocked é o natGuard para quem já tem runMu (RunOnce).
+func (w *Worker) natGuardLocked(ctx context.Context) []string {
 	cfg := w.settings.Get().Nat
 	st := NatStorage{At: time.Now()}
 	parts, err := w.NatPartitions(ctx)
@@ -464,8 +474,15 @@ func human(b int64) string {
 }
 
 func (w *Worker) cleanup(ctx context.Context) {
-	w.pool.Exec(ctx, `DELETE FROM sessions WHERE expires_at < now()`)
-	w.pool.Exec(ctx, `DELETE FROM unknown_sources WHERE last_seen < now() - interval '30 days'`)
-	w.pool.Exec(ctx, `DELETE FROM webhook_deliveries WHERE at < now() - interval '30 days'`)
-	w.pool.Exec(ctx, `DELETE FROM audit_events WHERE at < now() - interval '365 days'`)
+	w.execLog(ctx, `DELETE FROM sessions WHERE expires_at < now()`)
+	w.execLog(ctx, `DELETE FROM unknown_sources WHERE last_seen < now() - interval '30 days'`)
+	w.execLog(ctx, `DELETE FROM webhook_deliveries WHERE at < now() - interval '30 days'`)
+	w.execLog(ctx, `DELETE FROM audit_events WHERE at < now() - interval '365 days'`)
+}
+
+// execLog roda uma limpeza e registra a falha (antes o erro sumia e a retenção podia parar sem ninguém saber).
+func (w *Worker) execLog(ctx context.Context, q string, args ...any) {
+	if _, err := w.pool.Exec(ctx, q, args...); err != nil {
+		log.Printf("manutenção: %s: %v", strings.Fields(q)[2], err)
+	}
 }
