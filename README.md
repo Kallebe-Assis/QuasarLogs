@@ -106,7 +106,7 @@ navegador  ──HTTP :7070─────────────────�
 | **Logs** | Pesquisa (atalho `/`), período, botão **Filtros**, que abre o modal de filtros detalhados (tipo de equipamento e facility em menus de múltipla escolha; datas com hora em 24 h), etiquetas removíveis com os filtros aplicados, contagem «na página / total», paginação (início, anterior, atualizar, próxima, fim) com 50/100/200/500 por página, **ao vivo** (busca o que chegou a cada 3 s) e exportação CSV/TXT da mesma janela da tela. Clicar num log abre os detalhes, com atalhos («só este equipamento», «só este programa», «só esta severidade», copiar). |
 | **NAT (CGNAT)** | Ao abrir, mostra o que saiu nos últimos 15 minutos. Filtros: equipamento, IP privado (ou rede), IP público, porta pública, data/hora e margem. Resultado: **equipamento, IP privado → IP público** e período; clicando numa linha, abrem os intervalos com as portas e os protocolos. CSV detalhado. Abaixo: armazenamento e configuração do NAT. |
 | **Equipamentos** | Autorizados (cadastro manual ou vindo do NetQuasar, IPs extras, tipo, último log, silenciosos) e **Desconhecidos** (aprovar / ignorar). |
-| **Configurações** (só administradores) | Geral, Coleta (Syslog), Retenção, Integração NetQuasar, **Como configurar o equipamento** (comandos de exemplo com o IP e a porta certos), Rede, Usuários e Sistema (serviços, ingestão, licença, **atualizações**, auditoria). |
+| **Configurações** (só administradores) | Geral, Coleta (Syslog), Retenção, Integração NetQuasar, **Como configurar o equipamento** (comandos de exemplo com o IP e a porta certos), Rede, Usuários, **Backup** (cópia na Central, baixar e importar) e Sistema (serviços, ingestão, licença, **atualizações**, auditoria). |
 
 Todo botão **Atualizar** (o do topo das telas, o dos cards de Serviços, Licença, Atualizações e Recebimentos) mostra
 um spinner no meio da tela com o fundo borrado por pelo menos 2 segundos e, no fim, um aviso no canto dizendo se deu
@@ -166,6 +166,7 @@ O `nq-project.json` descreve isso à Central (pacote `*linux-amd64.tar.gz`, scri
 | Configurações > Integração NetQuasar | URL do webhook e segredo HMAC (mostrar/gerar novo), origens permitidas, desativar quem não veio na sincronização completa e histórico de recebimentos; URL do NetQuasar para **puxar a lista** (1×/dia por padrão, botão «Importar agora»). Detalhes em [docs/WEBHOOK-NETQUASAR.md](docs/WEBHOOK-NETQUASAR.md). |
 | Configurações > Rede | **IP/máscara, gateway e DNS** do contêiner e **porta da interface web**, os dois com confirmação pelo endereço novo e desfazer automático em 2 minutos. |
 | Configurações > Usuários | Administradores e operadores, redefinição de senha. |
+| Configurações > Backup | **Cópia na Central NQ** (último envio, *Enviar agora*), **baixar** a configuração (.json) e **importar** (restaurar; nada é apagado, usuários só se marcar). |
 | Configurações > Sistema | Estado dos serviços e da ingestão, reiniciar o rsyslog, licença, **atualizações** e auditoria (com filtros por tipo de ação, inclusive consultas de NAT). |
 | NAT (CGNAT) | Modo (agrupar / cada linha / ignorar), janela do agrupamento, retenção e limite de espaço do NAT. |
 
@@ -277,6 +278,18 @@ faz o check-in assinado (`POST /agent/v1/check` com `"project":"QuasarLogs"`); a
 - Binário de desenvolvimento (`go run`, sem `-X …/license.Enforce=true`) e sem chave: licença desligada.
 
 Contrato completo: `Central-NetQuasar/docs/padrao-projetos/01-contrato-central.md` §12.
+
+### Backup de configuração na Central
+
+Com a licença configurada, o Quasar Logs envia para a Central um arquivo **só com a configuração** (tabela `settings`,
+equipamentos, IPs extras e usuários com o hash da senha; nada de logs nem NAT): sozinho a cada 24 h (o primeiro ~3 min
+depois de subir) e sempre que a Central pede (backup agendado dela ou *Fazer backup agora* na aba **Backups** do
+servidor). O arquivo vai cifrado com a chave de licença (`POST /agent/v1/config-backup` com `"project":"QuasarLogs"`) e
+o estado do último envio segue no check-in (`config_backup`), que é o que coloca o Quasar Logs no backup agendado.
+Estado local em `/var/lib/quasarlogs/central-config-backup.json`.
+
+Restaurar: baixe o backup na Central (aba Backups do servidor) e importe em *Configurações > Backup > Importar
+configuração*. Formato: `_schema.kind = "quasarlogs_configuration"`, versão 1. Código: `internal/cfgbackup`.
 
 ## Arquivos, variáveis e banco
 

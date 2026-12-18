@@ -21,6 +21,7 @@ import (
 
 	"github.com/Kallebe-Assis/QuasarLogs/internal/api"
 	"github.com/Kallebe-Assis/QuasarLogs/internal/buildinfo"
+	"github.com/Kallebe-Assis/QuasarLogs/internal/cfgbackup"
 	"github.com/Kallebe-Assis/QuasarLogs/internal/config"
 	"github.com/Kallebe-Assis/QuasarLogs/internal/db"
 	"github.com/Kallebe-Assis/QuasarLogs/internal/ingest"
@@ -126,13 +127,17 @@ func main() {
 
 	// licença da Central NQ: primeiro check-in (até 15 s) antes de abrir a interface; depois a cada 5 min
 	lic := license.New(cfg.DataDir, buildinfo.Version)
+	// backup de configuração para a Central (diário e quando ela pede); o estado vai no check-in
+	backup := cfgbackup.NewRunner(pool, lic, buildinfo.Version, cfg.DataDir)
+	lic.SetConfigBackup(func() any { return backup.State() }, backup.Request)
 	lic.Start(ctx)
+	go backup.Run(ctx)
 
 	// procura versões novas no GitHub (1 min depois de subir e a cada 12 h)
 	upd := update.New(cfg.UpdateRepo, cfg.UpdateDir)
 	upd.Start(ctx)
 
-	srv := &api.Server{Cfg: cfg, Pool: pool, Store: st, Settings: sm, Ingest: ing, Maint: mw, Nat: natAgg, Sys: sys, Web: web.FS(), License: lic, Update: upd}
+	srv := &api.Server{Cfg: cfg, Pool: pool, Store: st, Settings: sm, Ingest: ing, Maint: mw, Nat: natAgg, Sys: sys, Web: web.FS(), License: lic, Update: upd, Backup: backup}
 	// sem WriteTimeout: as exportações de CSV podem levar minutos
 	httpSrv := &http.Server{Addr: cfg.HTTPAddr, Handler: srv.Router(), ReadHeaderTimeout: 15 * time.Second,
 		ReadTimeout: 60 * time.Second, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 64 << 10}

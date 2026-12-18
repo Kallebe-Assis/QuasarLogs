@@ -119,6 +119,21 @@ func (m *Manager) Get() All {
 	return c
 }
 
+// Reload relê tudo do banco (depois de importar um backup) e avisa quem acompanha as mudanças.
+func (m *Manager) Reload(ctx context.Context) error {
+	if err := m.Load(ctx); err != nil {
+		return err
+	}
+	m.mu.RLock()
+	subs := append([]func(All){}, m.subs...)
+	m.mu.RUnlock()
+	cur := m.Get()
+	for _, f := range subs {
+		f(cur)
+	}
+	return nil
+}
+
 // OnChange registra uma função chamada depois de cada gravação.
 func (m *Manager) OnChange(f func(All)) {
 	m.mu.Lock()

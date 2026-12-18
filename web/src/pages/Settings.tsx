@@ -15,6 +15,7 @@ import {
   SlidersHorizontal,
   Users,
   Radio,
+  DatabaseBackup,
 } from "lucide-react";
 import {
   api,
@@ -45,6 +46,7 @@ import {
 } from "../components/ui";
 import { UsersTab } from "./Users";
 import { Guide } from "./Devices";
+import { BackupTab } from "./BackupTab";
 
 const TABS = [
   { path: "geral", label: "Geral", icon: SlidersHorizontal },
@@ -58,6 +60,7 @@ const TABS = [
   },
   { path: "rede", label: "Rede", icon: Network },
   { path: "usuarios", label: "Usuários", icon: Users },
+  { path: "backup", label: "Backup", icon: DatabaseBackup },
   { path: "sistema", label: "Sistema", icon: Server },
 ];
 
@@ -123,6 +126,7 @@ export default function Settings() {
           />
           <Route path="rede" element={<NetworkTab />} />
           <Route path="usuarios" element={<UsersTab />} />
+          <Route path="backup" element={<BackupTab />} />
           <Route path="sistema" element={<SystemTab />} />
           <Route path="*" element={<Navigate to="geral" replace />} />
         </Routes>

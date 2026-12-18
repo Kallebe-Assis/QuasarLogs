@@ -17,6 +17,7 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/Kallebe-Assis/QuasarLogs/internal/cfgbackup"
 	"github.com/Kallebe-Assis/QuasarLogs/internal/config"
 	"github.com/Kallebe-Assis/QuasarLogs/internal/ingest"
 	"github.com/Kallebe-Assis/QuasarLogs/internal/license"
@@ -42,6 +43,7 @@ type Server struct {
 	Sys      *system.System
 	Update   *update.Checker
 	License  *license.Manager // licença da Central NQ (nil = desligada)
+	Backup   *cfgbackup.Runner // backup de configuração para a Central NQ
 	Web      fs.FS            // conteúdo de web/dist (pode ser nil no desenvolvimento)
 
 	loginMu   sync.Mutex
@@ -126,6 +128,10 @@ func (s *Server) Router() http.Handler {
 				r.Post("/settings/netquasar/secret", s.rotateSecret)
 				r.Get("/settings/netquasar/deliveries", s.webhookDeliveries)
 				r.Post("/settings/netquasar/pull", s.netquasarPullNow)
+				r.Get("/settings/config-backup", s.configBackupStatus)
+				r.Post("/settings/config-backup/send", s.configBackupSend)
+				r.Get("/settings/config-export", s.configExport)
+				r.Post("/settings/config-import", s.configImport)
 
 				r.Get("/system", s.systemInfo)
 				r.Post("/system/rsyslog/apply", s.rsyslogApply)

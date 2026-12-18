@@ -72,6 +72,8 @@ type Payload struct {
 	IssuedAt     int64  `json:"issued_at"`
 	ValidUntil   int64  `json:"valid_until"`
 	CheckEvery   int    `json:"check_every"`
+	// A Central pediu o backup de configuração (backup agendado ou «Fazer backup agora»).
+	ConfigBackupRequested bool `json:"config_backup_requested,omitempty"`
 }
 
 type signed struct {
@@ -110,7 +112,22 @@ type Manager struct {
 	lastOK    time.Time
 	lastErr   string
 	checkMu   sync.Mutex
+
+	// backup de configuração para a Central (SetConfigBackup): estado enviado no check-in e pedido da Central
+	backupState   func() any
+	backupRequest func()
 }
+
+// SetConfigBackup liga o backup de configuração: state vai no check-in ("config_backup", diz à Central que este
+// QuasarLogs sabe enviar backup) e onRequest é chamado quando a Central pede um backup.
+func (m *Manager) SetConfigBackup(state func() any, onRequest func()) {
+	m.mu.Lock()
+	m.backupState, m.backupRequest = state, onRequest
+	m.mu.Unlock()
+}
+
+// Ready: licença ligada e configurada (há chave, Central e chave pública) — dá para falar com a Central.
+func (m *Manager) Ready() bool { return m != nil && m.enabled && m.fatal == "" }
 
 // New lê a configuração do ambiente. dataDir guarda install-id e license-state.json.
 func New(dataDir, version string) *Manager {
@@ -214,6 +231,9 @@ func (m *Manager) CheckNow(ctx context.Context) {
 	p, err := m.check(ctx)
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err == nil && p.ConfigBackupRequested && m.backupRequest != nil {
+		go m.backupRequest()
+	}
 	m.lastCheck = time.Now()
 	if err != nil {
 		m.lastErr = err.Error()
@@ -232,13 +252,20 @@ func (m *Manager) CheckNow(ctx context.Context) {
 }
 
 func (m *Manager) check(ctx context.Context) (*Payload, error) {
-	body, _ := json.Marshal(map[string]any{
+	in := map[string]any{
 		"project":    Project,
 		"install_id": m.installID(),
 		"hostname":   hostname(),
 		"version":    m.version,
 		"hw":         collectHW(m.dataDir),
-	})
+	}
+	m.mu.RLock()
+	stateFn := m.backupState
+	m.mu.RUnlock()
+	if stateFn != nil {
+		in["config_backup"] = stateFn()
+	}
+	body, _ := json.Marshal(in)
 	nb := make([]byte, 16)
 	_, _ = rand.Read(nb)
 	nonce := hex.EncodeToString(nb)
